@@ -16,7 +16,7 @@ jobs:
       - run: bash build.sh
       - name: Verify iPhone binary
         run: |
-          xcrun lipo -verify_arch arm64 Payload/RazSwipe.app/RazSwipe
+          xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
       - name: Publish RazSwipe 0.1
         env:
