@@ -20,9 +20,9 @@ jobs:
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 0.1
+      - name: Publish RazSwipe 0.2
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.1 >/dev/null 2>&1; then exit 0; fi
-          gh release create v0.1 RazSwipe.ipa SHA256.txt --target "$GITHUB_SHA" --title "RazSwipe 0.1" --notes "iPhone · iOS 16+. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v0.2 >/dev/null 2>&1; then exit 0; fi
+          gh release create v0.2 RazSwipe.ipa SHA256.txt RS.png --target "$GITHUB_SHA" --title "RazSwipe 0.2" --notes "iPhone · iOS 16+. Альбомы, даты и четыре направления свайпа. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
