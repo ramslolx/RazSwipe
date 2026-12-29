@@ -5,8 +5,8 @@
 <key>CFBundleIdentifier</key><string>com.ramslolx.razswipe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleShortVersionString</key><string>0.2</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.3</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>CFBundleDevelopmentRegion</key><string>ru</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
@@ -15,8 +15,5 @@
 <key>UILaunchScreen</key><dict/>
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
-<key>NSPhotoLibraryUsageDescription</key><string>Для просмотра снимков и применения выбранных изменений при выходе из просмотра.</string>
-<key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict>
-<key>CFBundleIconFiles</key><array><string>Icon60</string><string>Icon40</string><string>Icon29</string><string>Icon20</string></array>
-</dict></dict>
+<key>NSPhotoLibraryUsageDescription</key><string>Для просмотра фото и видео и применения выбранных изменений при выходе из просмотра.</string>
 </dict></plist>
