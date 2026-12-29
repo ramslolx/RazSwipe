@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>RazSwipe</string>
+<key>CFBundleExecutable</key><string>RazSwipe</string>
+<key>CFBundleIdentifier</key><string>com.ramslolx.razswipe</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleDevelopmentRegion</key><string>ru</string>
+<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+<key>UIDeviceFamily</key><array><integer>1</integer></array>
+<key>MinimumOSVersion</key><string>16.0</string>
+<key>LSRequiresIPhoneOS</key><true/>
+<key>UILaunchScreen</key><dict/>
+<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+<key>NSPhotoLibraryUsageDescription</key><string>Для просмотра снимков и применения выбранных изменений после нажатия «Готово».</string>
+</dict></plist>
