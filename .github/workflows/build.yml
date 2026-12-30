@@ -49,9 +49,16 @@ jobs:
           precondition(History([a,b,PHAsset(localIdentifier:"c")]).missing.isEmpty)
           SWIFT
           echo 'import SQLite3' >> ProgressTest.swift
-          sed -n '/^struct Finding:/,/^}/p; /^final class ScanDB {/,/^}/p; /^enum Subject:/,/static func classify/p' RazSwipe.swift | sed 's/    static func classify.*/}/' >> ProgressTest.swift
+          sed -n '/^struct FaceRules:/,/^}/p; /^struct Finding:/,/^}/p; /^final class ScanDB {/,/^}/p; /^enum Subject:/,/static func classify/p' RazSwipe.swift | sed 's/    static func classify.*/}/' >> ProgressTest.swift
           sed -n '/^final class IncrementalSearch {/,/^}/p' RazSwipe.swift | sed '/    func reset(/,/^    }/d' >> ProgressTest.swift
           cat >> ProgressTest.swift <<'SWIFT'
+          var faceRules = FaceRules()
+          faceRules.merged["b"] = "a"
+          let portrait = Finding(faces:"a,b",mask:1,words:"",modified:1)
+          precondition(faceRules.keys(portrait) == ["a"])
+          faceRules.removed.insert("a")
+          precondition(faceRules.keys(portrait).isEmpty)
+          precondition(4007 - 2275 == 1732)
           let engine = IncrementalSearch()
           engine.terms = [("машины",["машины"])]
           for page in 0..<300 {
@@ -78,9 +85,9 @@ jobs:
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 0.6
+      - name: Publish RazSwipe 0.7
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.6 >/dev/null 2>&1; then exit 0; fi
-          gh release create v0.6 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.6" --notes "iPhone · iOS 16+. Поиск по частям, Live Photo, перемотка, адаптивные карточки и локальная диагностика. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v0.7 >/dev/null 2>&1; then exit 0; fi
+          gh release create v0.7 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.7" --notes "iPhone · iOS 16+. Обзор по 10 миниатюр, форматы просмотра, предзагрузка, статистика, группы лиц и обработка ошибок Vision. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
