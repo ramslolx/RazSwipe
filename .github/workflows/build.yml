@@ -27,7 +27,12 @@ jobs:
           enum Kind { case photo }
           SWIFT
           sed -n '/^struct Deck:/,/^struct Ring:/p' RazSwipe.swift | sed '$d' >> ProgressTest.swift
+          sed -n '/^enum Vocabulary {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           cat >> ProgressTest.swift <<'SWIFT'
+          precondition(Vocabulary.keywords(["car","cityscape"],0).contains("машины"))
+          precondition(Vocabulary.keywords(["city"],0).contains("город"))
+          precondition(Vocabulary.normalize("  АРТЁМ  ") == "артем")
+          precondition(Vocabulary.keywords([],8).contains("собаки"))
           let a = PHAsset(localIdentifier: "a")
           let b = PHAsset(localIdentifier: "b")
           UserDefaults.standard.set(["a","c"], forKey: "seen")
@@ -49,9 +54,9 @@ jobs:
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 0.4
+      - name: Publish RazSwipe 0.5
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.4 >/dev/null 2>&1; then exit 0; fi
-          gh release create v0.4 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.4" --notes "iPhone · iOS 16+. Прогресс разбора по разделам, прозрачное стекло и локальный поиск людей и животных. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v0.5 >/dev/null 2>&1; then exit 0; fi
+          gh release create v0.5 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.5" --notes "iPhone · iOS 16+. Поиск Vision, недавние запросы, привязка контактов к альбомам и настройка главного экрана. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
