@@ -180,7 +180,7 @@ enum Subject: Int, CaseIterable {
         case .dog: return "Собаки"
         }
     }
-    static func classify(_ asset: PHAsset, background: Bool, position:Int, visionFailed: inout Bool) -> Finding? {
+    static func classify(_ asset: PHAsset, background: Bool, position:Int, previous: Int?, visionFailed: inout Bool) -> Finding? {
         let opts = PHImageRequestOptions()
         opts.isSynchronous = true
         opts.isNetworkAccessAllowed = false
@@ -218,10 +218,11 @@ enum Subject: Int, CaseIterable {
                         return nil
                     }
                 }
-            } else { try handler.perform([faces,pets,tags]) }
+            } else if previous != nil { try handler.perform([tags]) } else { try handler.perform([faces,pets,tags]) }
         } catch { failure("vision combined item=\(position) cpu=false",error); visionFailed = true; return nil }
         let count = faces.results?.count ?? 0
         var mask = count > 1 ? Subject.group.rawValue : (count == 1 ? Subject.person.rawValue : 0)
+        if !background, let previous { mask = previous & ~16 }
         for observation in pets.results ?? [] {
             guard let label = observation.labels.first, label.confidence >= 0.55 else { continue }
             if label.identifier.lowercased() == "cat" { mask |= Subject.cat.rawValue }
@@ -391,7 +392,17 @@ final class IncrementalSearch {
     @Published var running = false
     @Published var count = 0
     @Published var total = 0
+    @Published var remainingTags = 0
     @Published var missed = 0
+    var units: Int { max(0,2*count-remainingTags) }
+    func checkpoint() {
+        trace("protected data unavailable running=\(running) count=\(count) pending=\(remainingTags)")
+        guard running else { return }
+        generation = UUID()
+        worker?.cancel()
+        resume = true
+        finish(true)
+    }
     @Published var paused = false
     private var worker: Task<Void,Never>?
     private var ticket: UIBackgroundTaskIdentifier = .invalid
@@ -422,8 +433,8 @@ final class IncrementalSearch {
                     }
                     self.systemTask = true
                     self.continuous = job
-                    job.progress.totalUnitCount = Int64(max(1,self.total+1))
-                    job.progress.completedUnitCount = Int64(self.count)
+                    job.progress.totalUnitCount = Int64(max(1,2*self.total+1))
+                    job.progress.completedUnitCount = Int64(self.units)
                     trace("background granted")
                     job.expirationHandler = { Task { @MainActor in trace("system expiration or cancellation"); if self.continuous === job { self.stop(automatic: true) } } }
                     self.endTicket()
@@ -467,6 +478,7 @@ final class IncrementalSearch {
     }
     func start(_ assets: [PHAsset]) {
         guard !running, !assets.isEmpty else { return }
+        guard UIApplication.shared.isProtectedDataAvailable else { resume = true; return }
         let token = UUID()
         generation = token
         paused = false
@@ -474,6 +486,8 @@ final class IncrementalSearch {
         missed = 0
         let todo = assets.filter { entries[$0.localIdentifier] == nil || entries[$0.localIdentifier]?.modified != ($0.modificationDate?.timeIntervalSince1970 ?? 0) }
         let pending = assets.filter { ((entries[$0.localIdentifier]?.mask ?? 0) & 16) != 0 && entries[$0.localIdentifier]?.modified == ($0.modificationDate?.timeIntervalSince1970 ?? 0) }
+        remainingTags = pending.count
+        let masks = Dictionary(pending.map { ($0.localIdentifier,entries[$0.localIdentifier]?.mask ?? 16) }, uniquingKeysWith: { first,_ in first })
         count = total - todo.count
         trace("scan start total=\(total) cached=\(count)")
         resume = !todo.isEmpty || !pending.isEmpty
@@ -491,14 +505,17 @@ final class IncrementalSearch {
             var last = Date()
             defer { ScanDB.shared.save(batch) }
             var delayed = pending
+            var partial = masks
+            var newSinceTags = 0
             var i = 0
             var lastLeft = todo.count
             while i < todo.count || !delayed.isEmpty {
                 let active = await MainActor.run { UIApplication.shared.applicationState == .active }
-                let filling = active && !delayed.isEmpty
+                if Task.isCancelled { return }
+                let filling = active && !delayed.isEmpty && (i == todo.count || newSinceTags >= 3)
                 if !filling && i == todo.count { break }
                 let asset = filling ? delayed.removeLast() : todo[i]
-                if !filling { i += 1 }
+                if !filling { i += 1; newSinceTags += 1 } else { newSinceTags = 0 }
                 lastLeft = todo.count-i
                 if Task.isCancelled { return }
                 var retry = 0
@@ -508,16 +525,17 @@ final class IncrementalSearch {
                         try? await Task.sleep(nanoseconds:500_000_000)
                     }
                     let bg = await MainActor.run { UIApplication.shared.applicationState != .active }
+                    if bg && filling { delayed.append(asset); break }
                     var failed = false
-                    if let result = autoreleasepool(invoking: { Subject.classify(asset,background:bg,position:i,visionFailed:&failed) }) {
+                    if let result = autoreleasepool(invoking: { Subject.classify(asset,background:bg,position:i,previous:partial[asset.localIdentifier],visionFailed:&failed) }) {
                         batch[asset.localIdentifier] = result
-                        if result.mask & 16 != 0 { delayed.append(asset) }
+                        if result.mask & 16 != 0 { delayed.append(asset); partial[asset.localIdentifier] = result.mask } else { partial.removeValue(forKey:asset.localIdentifier) }
                         if retry > 0 { trace("vision recovered item=\(i) retries=\(retry)") }
                         break
                     }
                     if !failed || !bg { if !filling { skipped += 1 }; break }
                     let ok = ScanDB.shared.save(batch)
-                    await self?.publish(batch,token,lastLeft,skipped,ok)
+                    await self?.publish(batch,token,lastLeft + 1,skipped,ok,partial.count)
                     batch = [:]
                     retry += 1
                     if retry > 5 {
@@ -537,13 +555,13 @@ final class IncrementalSearch {
                 let final = i == todo.count && (delayed.isEmpty || !active)
                 if final || batch.count >= 96 || Date().timeIntervalSince(last) > 1.2 || (i == 1 && !filling) {
                     let ok = ScanDB.shared.save(batch)
-                    await self?.publish(batch,token,lastLeft,skipped,ok)
+                    await self?.publish(batch,token,lastLeft,skipped,ok,partial.count)
                     batch = [:]
                     last = Date()
                 }
             }
-            if !batch.isEmpty { let ok = ScanDB.shared.save(batch); await self?.publish(batch,token,lastLeft,skipped,ok); batch = [:] }
-            await self?.completed(token,delayed.count)
+            if !batch.isEmpty { let ok = ScanDB.shared.save(batch); await self?.publish(batch,token,lastLeft,skipped,ok,partial.count); batch = [:] }
+            await self?.completed(token,partial.count)
         }
     }
     func suspendScan(_ token: UUID) {
@@ -551,17 +569,18 @@ final class IncrementalSearch {
         stop(automatic:true)
         if UIApplication.shared.applicationState == .active { paused = true; resume = false }
     }
-    func publish(_ data: [String:Finding], _ token: UUID, _ left: Int, _ unavailable: Int, _ ok: Bool) {
+    func publish(_ data: [String:Finding], _ token: UUID, _ left: Int, _ unavailable: Int, _ ok: Bool, _ pending: Int) {
         guard generation == token else { return }
         if !ok { storageError = true }
         for (id,finding) in data { entries[id] = finding }
         count = total - left - unavailable
+        remainingTags = pending
         missed = unavailable
-        trace("scan \(count)/\(total) missing=\(missed) batch=\(data.count) db=\(ok)")
+        trace("scan \(count)/\(total) missing=\(missed) pending=\(pending) protected=\(UIApplication.shared.isProtectedDataAvailable) batch=\(data.count) db=\(ok)")
         if !data.isEmpty { updates.send(data) }
         if #available(iOS 26.0, *), let job = continuous as? BGContinuedProcessingTask {
-            job.progress.completedUnitCount = Int64(count)
-            job.updateTitle("RazSwipe",subtitle:"Распознано \(count) из \(total)")
+            job.progress.completedUnitCount = Int64(units)
+            job.updateTitle("RazSwipe",subtitle:"Проверено \(count)/\(total) · Метки \(count-remainingTags)")
         }
     }
     func completed(_ token: UUID,_ deferred: Int) {
@@ -591,7 +610,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-0.8.1-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-0.9-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -600,7 +619,7 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 0.8.1 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 0.9 iOS \(UIDevice.current.systemVersion)")
             write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
             write("scan registered=\(scan.registrationOK) granted=\(scan.systemTask) running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
@@ -786,6 +805,78 @@ final class Feed: ObservableObject {
     let stream = PassthroughSubject<Deck,Never>()
     func send(_ value: Deck) { stream.send(value) }
 }
+struct SwipeTutorial: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var page = 0
+    @State private var demo = false
+    @State private var drag = CGSize.zero
+    @State private var feedback = ""
+    private let steps: [(String,String,String,Pick?,CGSize)] = [
+        ("Откройте блок","Выберите дату, альбом или случайную подборку. Коснитесь миниатюры, чтобы начать с неё. Размер сетки меняется в настройках.","square.grid.3x3.fill",nil,.zero),
+        ("Влево · В корзину","Потяните карточку влево. Файл пока только отмечен для удаления.","arrow.left",.trash,CGSize(width:-92,height:0)),
+        ("Вправо · Оставить","Смахните вправо, чтобы сохранить файл как есть и отметить его просмотренным.","arrow.right",.keep,CGSize(width:92,height:0)),
+        ("Вверх · В избранное","Смахните вверх, чтобы отметить любимый кадр.","arrow.up",.star,CGSize(width:0,height:-84)),
+        ("Вниз · В альбом","Смахните вниз. В галерее появится выбор альбома. Здесь можно просто потренироваться.","arrow.down",.album,CGSize(width:0,height:84)),
+        ("Видео и Live Photo","Перематывайте видео ползунком. Звук переключается кнопкой динамика. Удерживайте Live Photo для воспроизведения.","livephoto",nil,.zero),
+        ("Завершите просмотр","Нажмите «Выйти», чтобы применить решения и вернуться к миниатюрам. Проверьте запрос iOS на удаление. Ещё одно нажатие вернёт на главный экран.","checkmark.circle.fill",nil,.zero),
+        ("Поиск по словам","Введите запрос, например «машины». Результаты пополняются по мере сканирования. Для уточнения меток оставьте приложение открытым. После разблокировки вернитесь в RazSwipe.","magnifyingglass",nil,.zero),
+        ("Если поиск остановился","В настройках включите запись ошибок. Повторите проблему, вернитесь в приложение и остановите запись. Сохраните журнал для разбора.","doc.text.magnifyingglass",nil,.zero)
+    ]
+    var body: some View {
+        let step = steps[page]
+        VStack(spacing:16) {
+            ProgressView(value:Double(page+1),total:Double(steps.count))
+            ScrollView {
+                VStack(spacing:14) {
+                    Text(step.0).font(.title2.bold())
+                    Text(step.1).multilineTextAlignment(.center)
+                    ZStack {
+                        RoundedRectangle(cornerRadius:24).fill(Color.secondary.opacity(0.08))
+                        if let pick = step.3 {
+                            Label(pick.rawValue,systemImage:pick.icon).foregroundStyle(pick.color).font(.headline)
+                        }
+                        VStack(spacing:8) {
+                            Image(systemName:step.3 == nil ? step.2 : "mountain.2.fill").font(.system(size:44))
+                            if step.3 != nil { Image(systemName:step.2).font(.title.bold()) }
+                        }
+                        .foregroundStyle(.white).frame(width:144,height:146)
+                        .background(LinearGradient(colors:[.indigo,.blue],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:22))
+                        .scaleEffect(demo && step.3 == nil ? 1.12 : 1)
+                        .offset(drag != .zero ? drag : (demo ? step.4 : .zero))
+                        .gesture(DragGesture().onChanged { v in
+                            if step.3 != nil { drag = v.translation }
+                        }.onEnded { v in
+                            guard let expected = step.3 else { return }
+                            let actual = Pick.direction(v.translation)
+                            feedback = Pick.progress(v.translation) < 1 ? "Потяните чуть дальше" : actual == expected ? "Верно! " + actual.rawValue : "Попробуйте ещё раз"
+                            withAnimation(.spring()) { drag = .zero }
+                        })
+                    }.frame(height:320).clipped()
+                    Text(feedback.isEmpty ? (step.3 == nil ? "" : "Попробуйте на карточке. Галерея не изменится.") : feedback).font(.callout).multilineTextAlignment(.center)
+                }
+            }
+            HStack {
+                Button("Назад") { page -= 1 }.disabled(page == 0)
+                Spacer()
+                Text("\(page+1) / \(steps.count)").monospacedDigit()
+                Spacer()
+                Button(page == steps.count-1 ? "Закрыть" : "Далее") {
+                    if page == steps.count-1 { dismiss() } else { page += 1 }
+                }.buttonStyle(.borderedProminent)
+            }
+        }.padding().navigationTitle("Инструкция").navigationBarTitleDisplayMode(.inline)
+        .task(id:page) {
+            feedback = ""; drag = .zero; demo = false
+            guard !reduced else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds:1_100_000_000) } catch { return }
+                if drag == .zero && feedback.isEmpty { withAnimation(.easeInOut(duration:0.72)) { demo.toggle() } }
+            }
+        }
+    }
+}
+
 struct Home: View {
     @StateObject private var prefs = Preferences()
     @ObservedObject private var scan = ScannerStore.shared
@@ -882,11 +973,14 @@ struct Home: View {
             }
             if scan.systemTask { Label("Фоновая обработка активна",systemImage:"waveform") .font(.caption) }
             if scan.storageError { Text("Не удалось сохранить индекс. Проверьте свободное место.").font(.caption) }
-            if scan.running || scan.paused || scan.missed > 0 {
+            if scan.running || scan.paused || scan.missed > 0 || scan.remainingTags > 0 {
                 HStack {
                     VStack(alignment: .leading) {
-                        Text(scan.running ? "Распознавание · \(scan.count) из \(scan.total)" : scan.paused ? "Поиск приостановлен" : "Нет миниатюр · \(scan.missed)").font(.caption)
-                        ProgressView(value: Double(scan.count), total: Double(max(1,scan.total)))
+                        Text(scan.running ? "Распознавание · \(scan.count) из \(scan.total)" : scan.paused ? "Поиск приостановлен" : scan.missed > 0 ? "Нет миниатюр · \(scan.missed)" : "Метки в очереди").font(.caption)
+                        if scan.remainingTags > 0 {
+                            Text("Для поиска по словам осталось уточнить · \(scan.remainingTags)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: Double(scan.units), total: Double(max(1,2*scan.total)))
                     }
                     Button(scan.running ? "Пауза" : "Продолжить") {
                         if scan.running { scan.stop() } else { scan.start(photos) }
@@ -914,6 +1008,11 @@ struct Home: View {
                 if PHPhotoLibrary.authorizationStatus(for: .readWrite) != status { reload() }
                 else if scan.resume && !scan.running { scan.start(photos) }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in scan.checkpoint() }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            trace("protected data restored resume=\(scan.resume)")
+            if scan.resume && !scan.running && phase == .active { scan.start(photos) }
         }
         .onReceive(scan.updates) { batch in refreshResults(batch) }
         .onChange(of: showSubjects) { open in
@@ -943,6 +1042,7 @@ struct Home: View {
         NavigationStack {
             List {
                 Section {
+                    NavigationLink { SwipeTutorial() } label: { Label("Инструкция",systemImage:"book.fill") }
                     Picker("Миниатюры",selection:$columns) {
                         Text("Маленькие · 10 в ряд").tag(10)
                         Text("Средние · 7 в ряд").tag(7)
@@ -966,7 +1066,7 @@ struct Home: View {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"0.8.1")
+                    LabeledContent("Версия",value:"0.9")
                 }
             }.navigationTitle("Настройки")
         }
