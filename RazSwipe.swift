@@ -1,6 +1,7 @@
 import SwiftUI
 import Photos
 import Vision
+import CoreML
 import PhotosUI
 import SQLite3
 import Combine
@@ -110,6 +111,17 @@ struct Ring: View {
     }
 }
 
+func cpuIfNeeded(_ request: VNRequest,_ bg: Bool) {
+    guard bg else { return }
+    if #available(iOS 17.0, *), let stages = try? request.supportedComputeStageDevices {
+        for (stage,devices) in stages {
+            if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                request.setComputeDevice(cpu,for:stage)
+            }
+        }
+    } else { request.usesCPUOnly = true }
+}
+
 enum Subject: Int, CaseIterable {
     case person = 1, group = 2, cat = 4, dog = 8
     var key: String { "s\(rawValue)" }
@@ -145,7 +157,7 @@ enum Subject: Int, CaseIterable {
         let faces = VNDetectFaceRectanglesRequest()
         let pets = VNRecognizeAnimalsRequest()
         let tags = VNClassifyImageRequest()
-        for request in [tags, pets, faces] as [VNRequest] { request.usesCPUOnly = background }
+        for request in [tags, pets, faces] as [VNRequest] { cpuIfNeeded(request,background) }
         do {
             try VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([faces, pets, tags])
         } catch { failure("vision",error); return nil }
@@ -163,20 +175,154 @@ enum Subject: Int, CaseIterable {
             text.recognitionLevel = .accurate
             text.recognitionLanguages = ["ru-RU","en-US"]
             text.usesLanguageCorrection = false
-            text.usesCPUOnly = background
+            cpuIfNeeded(text,background)
             try? VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([text])
             let lines = (text.results ?? []).prefix(14).compactMap { $0.topCandidates(1).first?.string }
             words += " " + Vocabulary.normalize(String(lines.joined(separator:" ").prefix(480)))
         }
-        return Finding(mask: mask, words: words, modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
+        let ids = count == 0 ? "" : FaceBank.shared.identify(faces.results ?? [],cg,orientation,background)
+        return Finding(faces:ids,mask: mask, words: words, modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
     }
 }
 
 
 struct Finding: Codable {
+    var faces: String? = nil
     let mask: Int
     let words: String
     let modified: Double
+}
+
+
+final class FaceBank {
+    static let shared = FaceBank()
+    private let lock = NSLock()
+    private let root: URL
+    private var prototypes = [(String,[Float])]()
+    private init() {
+        root = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("similar07")
+        try? FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        let urls = (try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []
+        for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).suffix(400) {
+            if let data = try? Data(contentsOf:url), data.count == 256 * MemoryLayout<Float>.size {
+                prototypes.append((url.lastPathComponent,data.withUnsafeBytes { Array($0.bindMemory(to:Float.self)) }))
+            }
+        }
+    }
+    func match(_ feature: VNFeaturePrintObservation, excluding: Set<String>) -> String? {
+        guard feature.elementType == .float, feature.elementCount >= 256 else { return nil }
+        var vector = feature.data.withUnsafeBytes { Array($0.bindMemory(to:Float.self).prefix(256)) }
+        let norm = sqrt(vector.reduce(Float(0)) { $0 + $1*$1 })
+        guard norm > 0 else { return nil }
+        for i in vector.indices { vector[i] /= norm }
+        lock.lock()
+        defer { lock.unlock() }
+        var best: Float = 0.84
+        var target: String?
+        for (key,ref) in prototypes where !excluding.contains(key) {
+            var dot: Float = 0
+            for i in 0..<256 { dot += ref[i]*vector[i] }
+            if dot > best { best = dot; target = key }
+        }
+        if let target { return target }
+        let key = "f"+String(Int(Date().timeIntervalSince1970*1000))+"-"+UUID().uuidString
+        let data = vector.withUnsafeBytes { Data($0) }
+        try? data.write(to:root.appendingPathComponent(key),options:.atomic)
+        prototypes.append((key,vector))
+        if prototypes.count > 400 { prototypes.removeFirst() }
+        return key
+    }
+    func identify(_ faces: [VNFaceObservation], _ cg: CGImage, _ orientation: CGImagePropertyOrientation, _ bg: Bool) -> String {
+        var ids = Set<String>()
+        for face in faces.prefix(8) where face.confidence >= 0.65 {
+            let box = face.boundingBox
+            if min(box.width,box.height) < 0.075 { continue }
+            let req = VNGenerateImageFeaturePrintRequest()
+            cpuIfNeeded(req,bg)
+            req.regionOfInterest = box.insetBy(dx:-box.width*0.08,dy:-box.height*0.08).intersection(CGRect(x:0,y:0,width:1,height:1))
+            req.imageCropAndScaleOption = .centerCrop
+            do {
+                try VNImageRequestHandler(cgImage:cg,orientation:orientation,options:[:]).perform([req])
+                if let feature = req.results?.first as? VNFeaturePrintObservation, let key = match(feature,excluding:ids) { ids.insert(key) }
+            } catch { failure("face print",error) }
+        }
+        return ids.sorted().joined(separator:",")
+    }
+}
+
+struct FaceRules: Codable, Equatable {
+    var titles = [String:String]()
+    var merged = [String:String]()
+    var removed = Set<String>()
+    func root(_ key:String) -> String {
+        var current = key
+        var visited = Set<String>()
+        while let target = merged[current], visited.insert(current).inserted { current = target }
+        return current
+    }
+    func keys(_ finding: Finding?) -> Set<String> {
+        Set((finding?.faces ?? "").split(separator:",").map { root(String($0)) }).subtracting(removed)
+    }
+    func title(_ key:String) -> String { titles[key] ?? "Человек " + String(key.suffix(4)) }
+}
+
+struct FaceEditor: View {
+    @ObservedObject var prefs: Preferences
+    let groups: [Deck]
+    @State private var selected = Set<String>()
+    @State private var editing: Deck?
+    @State private var name = ""
+    @State private var confirm = false
+    var body: some View {
+        List {
+            Text("Нажмите карандаш, чтобы дать имя. Выберите несколько групп и объедините их, если это один человек. Удаление группы не удаляет снимки.").font(.footnote)
+            ForEach(groups,id:\.key) { group in
+                HStack {
+                    Button {
+                        if !selected.insert(group.key).inserted { selected.remove(group.key) }
+                    } label: {
+                        HStack {
+                            Image(systemName:selected.contains(group.key) ? "checkmark.circle.fill":"circle")
+                            if let photo = group.cover { Cover(photo:photo).frame(width:52,height:52).clipShape(Circle()) }
+                            Text(group.title).foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(group.total)").foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(.borderless)
+                    Button { name = prefs.faces.titles[group.key] ?? ""; editing = group } label: {
+                        Image(systemName:"pencil").frame(width:36,height:44)
+                    }.buttonStyle(.borderless)
+                }
+            }
+            if groups.isEmpty { Text("Для поиска лиц раскройте «Люди и животные» на главном экране.") }
+            if !prefs.faces.removed.isEmpty { Button("Вернуть удалённые группы") { prefs.faces.removed = [] } }
+        }.navigationTitle("Люди").navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge:.bottom) {
+            HStack {
+                Button("Объединить") {
+                    let chosen = groups.filter { selected.contains($0.key) }
+                    guard let main = chosen.first(where:{ prefs.faces.titles[$0.key] != nil }) ?? chosen.first else { return }
+                    var rules = prefs.faces
+                    for g in chosen where g.key != main.key { rules.merged[g.key] = main.key }
+                    prefs.faces = rules
+                    selected = []
+                }.disabled(selected.count < 2)
+                Spacer()
+                Button("Удалить группы",role:.destructive) { confirm = true }.disabled(selected.isEmpty)
+            }.padding().background(.bar)
+        }
+        .alert("Имя человека",isPresented:Binding(get:{ editing != nil },set:{ if !$0 { editing = nil } }),presenting:editing) { group in
+            TextField("Например, Арсений",text:$name)
+            Button("Сохранить") {
+                let text = name.trimmingCharacters(in:.whitespacesAndNewlines)
+                prefs.faces.titles[group.key] = text.isEmpty ? nil : text
+            }
+            Button("Отмена",role:.cancel) {}
+        }
+        .confirmationDialog("Убрать выбранные группы из RazSwipe?",isPresented:$confirm) {
+            Button("Убрать, сохранив фото",role:.destructive) { prefs.faces.removed.formUnion(selected); selected = [] }
+        }
+    }
 }
 
 enum Vocabulary {
@@ -227,17 +373,18 @@ final class ScanDB {
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         guard sqlite3_open(root.appendingPathComponent("media06.sqlite").path, &db) == SQLITE_OK else { return }
         sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,mask INTEGER,words TEXT,stamp REAL)", nil,nil,nil)
+        sqlite3_exec(db,"ALTER TABLE media ADD COLUMN faces TEXT",nil,nil,nil)
     }
     func read() -> [String:Finding] {
         lock.lock()
         defer { lock.unlock() }
         var result = [String:Finding]()
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db,"SELECT id,mask,words,stamp FROM media",-1,&stmt,nil) == SQLITE_OK else { return result }
+        guard sqlite3_prepare_v2(db,"SELECT id,mask,words,stamp,faces FROM media",-1,&stmt,nil) == SQLITE_OK else { return result }
         defer { sqlite3_finalize(stmt) }
         while sqlite3_step(stmt) == SQLITE_ROW {
             let id = String(cString:sqlite3_column_text(stmt,0))
-            result[id] = Finding(mask:Int(sqlite3_column_int(stmt,1)),words:String(cString:sqlite3_column_text(stmt,2)),modified:sqlite3_column_double(stmt,3))
+            result[id] = Finding(faces:sqlite3_column_text(stmt,4).map { String(cString:$0) },mask:Int(sqlite3_column_int(stmt,1)),words:String(cString:sqlite3_column_text(stmt,2)),modified:sqlite3_column_double(stmt,3))
         }
         return result
     }
@@ -246,7 +393,7 @@ final class ScanDB {
         lock.lock()
         defer { lock.unlock() }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO media VALUES(?,?,?,?)",-1,&stmt,nil) == SQLITE_OK else { return false }
+        guard sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO media(id,mask,words,stamp,faces) VALUES(?,?,?,?,?)",-1,&stmt,nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_exec(db,"BEGIN IMMEDIATE",nil,nil,nil) == SQLITE_OK else { return false }
         let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -256,6 +403,7 @@ final class ScanDB {
             sqlite3_bind_int(stmt,2,Int32(f.mask))
             sqlite3_bind_text(stmt,3,f.words,-1,copy)
             sqlite3_bind_double(stmt,4,f.modified)
+            if let faces = f.faces { sqlite3_bind_text(stmt,5,faces,-1,copy) } else { sqlite3_bind_null(stmt,5) }
             if sqlite3_step(stmt) != SQLITE_DONE { sqlite3_exec(db,"ROLLBACK",nil,nil,nil); return false }
         }
         if sqlite3_exec(db,"COMMIT",nil,nil,nil) == SQLITE_OK { return true }
@@ -266,6 +414,9 @@ final class ScanDB {
 
 final class IncrementalSearch {
     let queue = DispatchQueue(label:"RazSwipe.results",qos:.userInitiated)
+    var faceHits = [String:IndexSet]()
+    var faceKeys = [String:Set<String>]()
+    var rules = FaceRules()
     var hits = [String:IndexSet]()
     var subjects = [Int:IndexSet]()
     var positions = [String:Int]()
@@ -274,6 +425,7 @@ final class IncrementalSearch {
     var base = [String:String]()
     func reset(_ source: [PHAsset], _ catalog: LibraryIndex, _ names: [String:String], _ queries: [String]) {
         hits.removeAll()
+        faceKeys.removeAll(); faceHits.removeAll()
         subjects.removeAll()
         positions.removeAll()
         base.removeAll()
@@ -296,7 +448,14 @@ final class IncrementalSearch {
             if (entry?.mask ?? 0) & subject.rawValue != 0 { subjects[subject.rawValue,default:IndexSet()].insert(i) }
             else { subjects[subject.rawValue]?.remove(i) }
         }
-        let words = (entry?.words ?? "") + (base[id] ?? "")
+        let keys = rules.keys(entry)
+        for old in faceKeys[id] ?? [] { faceHits[old]?.remove(i) }
+        var words = (entry?.words ?? "") + (base[id] ?? "")
+        if !keys.isEmpty { faceKeys[id] = keys }
+        for key in keys {
+            faceHits[key,default:IndexSet()].insert(i)
+            if let name = rules.titles[key] { words += " " + Vocabulary.normalize(name) }
+        }
         for (term,parts) in terms {
             if !parts.isEmpty && parts.allSatisfy({ words.contains($0) }) { hits[term,default:IndexSet()].insert(i) }
             else { hits[term]?.remove(i) }
@@ -321,7 +480,9 @@ final class IncrementalSearch {
     private var ticket: UIBackgroundTaskIdentifier = .invalid
     private var continuous: BGTask?
     private var registered = false
-    private let identifier = "com.ramslolx.razswipe.scan"
+    private var identifier = "com.ramslolx.razswipe.scan"
+    @Published var systemTask = false
+    var registrationOK: Bool { registered }
     private var generation = UUID()
     private static let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("vision05.json")
     private init() {
@@ -332,12 +493,17 @@ final class IncrementalSearch {
             ScanDB.shared.save(saved)
         }
         if #available(iOS 26.0, *) {
-            registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
+            let installed = (Bundle.main.bundleIdentifier ?? "com.ramslolx.razswipe") + ".scan"
+            let candidates = installed == identifier ? [identifier] : [installed, identifier]
+            for candidate in candidates {
+                identifier = candidate
+                registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: candidate, using: .main) { task in
                 Task { @MainActor in
                     guard self.running, let job = task as? BGContinuedProcessingTask else {
                         task.setTaskCompleted(success: false)
                         return
                     }
+                    self.systemTask = true
                     self.continuous = job
                     job.progress.totalUnitCount = Int64(max(1,self.total))
                     job.progress.completedUnitCount = Int64(self.count)
@@ -345,6 +511,8 @@ final class IncrementalSearch {
                     job.expirationHandler = { Task { @MainActor in self.stop(automatic: true) } }
                     self.endTicket()
                 }
+                }
+                if registered { break }
             }
         }
     }
@@ -363,6 +531,7 @@ final class IncrementalSearch {
     func finish(_ success: Bool) {
         if #available(iOS 26.0, *), registered && continuous == nil { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
         continuous?.setTaskCompleted(success: success)
+        systemTask = false
         continuous = nil
         endTicket()
         running = false
@@ -383,12 +552,13 @@ final class IncrementalSearch {
         paused = false
         total = assets.count
         missed = 0
-        let todo = assets.filter { entries[$0.localIdentifier] == nil || entries[$0.localIdentifier]?.modified != ($0.modificationDate?.timeIntervalSince1970 ?? 0) }
+        let todo = assets.filter { ((entries[$0.localIdentifier]?.mask ?? 0) & 3 != 0 && entries[$0.localIdentifier]?.faces == nil) || entries[$0.localIdentifier] == nil || entries[$0.localIdentifier]?.modified != ($0.modificationDate?.timeIntervalSince1970 ?? 0) }
         count = total - todo.count
         trace("scan start total=\(total) cached=\(count)")
         resume = !todo.isEmpty
         guard !todo.isEmpty else { return }
         running = true
+        trace("background registration=\(registered) bundleMatch=\(identifier.hasPrefix(Bundle.main.bundleIdentifier ?? "?"))")
         if #available(iOS 26.0, *), registered {
             let req = BGContinuedProcessingTaskRequest(identifier: identifier, title: "RazSwipe", subtitle: "Поиск объектов")
             req.strategy = .queue
@@ -397,6 +567,7 @@ final class IncrementalSearch {
         worker = Task.detached(priority: .utility) { [weak self] in
             var batch = [String:Finding]()
             var skipped = 0
+            var blocked = 0
             var last = Date()
             defer { ScanDB.shared.save(batch) }
             for (i,asset) in todo.enumerated() {
@@ -404,7 +575,19 @@ final class IncrementalSearch {
                 let bg = await MainActor.run { UIApplication.shared.applicationState != .active }
                 if let result = autoreleasepool(invoking: { Subject.classify(asset,background:bg) }) {
                     batch[asset.localIdentifier] = result
-                } else { skipped += 1 }
+                    blocked = 0
+                } else {
+                    skipped += 1
+                    blocked = bg ? blocked+1 : 0
+                    if blocked >= 3 {
+                        trace("background unavailable; checkpoint")
+                        let ok = ScanDB.shared.save(batch)
+                        await self?.publish(batch,token,todo.count-i-1,skipped,ok)
+                        batch = [:]
+                        await self?.suspendScan(token)
+                        return
+                    }
+                }
                 let final = i+1 == todo.count
                 if final || batch.count >= 96 || Date().timeIntervalSince(last) > 1.2 || i == 0 {
                     let ok = ScanDB.shared.save(batch)
@@ -416,16 +599,22 @@ final class IncrementalSearch {
             await self?.completed(token)
         }
     }
+    func suspendScan(_ token: UUID) {
+        guard token == generation else { return }
+        stop(automatic:true)
+        if UIApplication.shared.applicationState == .active { paused = true; resume = false }
+    }
     func publish(_ data: [String:Finding], _ token: UUID, _ left: Int, _ unavailable: Int, _ ok: Bool) {
         guard generation == token else { return }
         if !ok { storageError = true }
         for (id,finding) in data { entries[id] = finding }
-        count = total - left
+        count = total - left - unavailable
         missed = unavailable
         trace("scan \(count)/\(total) missing=\(missed) batch=\(data.count) db=\(ok)")
         if !data.isEmpty { updates.send(data) }
         if #available(iOS 26.0, *), let job = continuous as? BGContinuedProcessingTask {
             job.progress.completedUnitCount = Int64(count)
+            job.updateTitle("RazSwipe",subtitle:"Распознано \(count) из \(total)")
         }
     }
     func completed(_ token: UUID) {
@@ -455,7 +644,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-0.6-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-0.7-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -464,7 +653,7 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 0.6 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 0.7 iOS \(UIDevice.current.systemVersion)")
             let scan = ScannerStore.shared
             write("scan running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
         } catch { warning = "Не удалось создать журнал. Проверьте свободное место." }
@@ -549,6 +738,9 @@ struct ContactChooser: UIViewControllerRepresentable {
 }
 
 final class Preferences: ObservableObject {
+    @Published var faces: FaceRules = (try? JSONDecoder().decode(FaceRules.self,from:UserDefaults.standard.data(forKey:"faces07") ?? Data())) ?? FaceRules() {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(faces),forKey:"faces07") }
+    }
     static let sections = ["Случайно","Ранее искали","Даты","Альбомы","Типы медиа","Люди и животные"]
     @Published var order = UserDefaults.standard.dictionary(forKey: "orders05") as? [String:[String]] ?? [:] {
         didSet { UserDefaults.standard.set(order, forKey: "orders05") }
@@ -672,6 +864,7 @@ struct Home: View {
     @SceneStorage("input06") private var input = ""
     @SceneStorage("query06") private var query = ""
     @State private var results = [Deck]()
+    @State private var clusters = [Deck]()
     @State private var people = [Deck]()
     @State private var picking = false
     @State private var selectedAlbum = ""
@@ -695,10 +888,11 @@ struct Home: View {
         let source = photos
         let catalog = index
         let names = prefs.names
+        let rules = prefs.faces
         if batch == nil { searchID = UUID() }
         let token = searchID
         let subjects = showSubjects
-        guard !terms.isEmpty || subjects else { results = []; return }
+        guard !terms.isEmpty || subjects || homeTab == 1 else { results = []; return }
         let initial = batch == nil ? scan.entries : [:]
         let search = engine
         let opened = deck?.key
@@ -706,11 +900,19 @@ struct Home: View {
             if let batch {
                 for (id,finding) in batch { search.update(id,finding) }
             } else {
+                search.rules = rules
                 search.reset(source,catalog,names,terms)
                 for asset in source { search.update(asset.localIdentifier,initial[asset.localIdentifier]) }
             }
             let found = terms.map { term in
                 catalog.history.make("q"+term,term,(search.hits[term] ?? IndexSet()).map { source[$0] })
+            }
+            let faces = search.faceHits.compactMap { key, indices -> Deck? in
+                guard !indices.isEmpty else { return nil }
+                return catalog.history.make(key,rules.title(key),indices.map { source[$0] })
+            }.sorted { a,b in
+                if a.total != b.total { return a.total > b.total }
+                return a.key < b.key
             }
             let classified = Subject.allCases.map { subject in
                 catalog.history.make(subject.key,subject.title,(search.subjects[subject.rawValue] ?? IndexSet()).map { source[$0] })
@@ -720,7 +922,8 @@ struct Home: View {
                 trace("search results sets=\(found.count) matches=\(found.reduce(0) { $0 + $1.total })")
                 results = found
                 people = classified
-                if let opened, opened == deck?.key, let latest = (found+classified).first(where: { $0.key == opened }) {
+                clusters = faces
+                if let opened, opened == deck?.key, let latest = (found+classified+faces).first(where: { $0.key == opened }) {
                     additions.send(latest)
                 }
             }
@@ -767,6 +970,7 @@ struct Home: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 } else { Text(scan.running ? "Ищу совпадения…" : "Совпадений нет").foregroundStyle(.secondary) }
             }
+            if scan.systemTask { Label("Фоновая обработка активна",systemImage:"waveform") .font(.caption) }
             if scan.storageError { Text("Не удалось сохранить индекс. Проверьте свободное место.").font(.caption) }
             if scan.running || scan.paused || scan.missed > 0 {
                 HStack {
@@ -788,7 +992,8 @@ struct Home: View {
             settings.tabItem { Label("Настройки", systemImage:"gearshape.fill") }.tag(1)
         }
         .onAppear { reload() }
-        .onChange(of: homeTab) { trace("tab \($0)") }
+        .onChange(of: homeTab) { trace("tab \($0)"); refreshResults() }
+        .onChange(of: prefs.faces) { _ in refreshResults() }
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)) { _ in trace("WARN memory pressure") }
         .onChange(of: phase) { value in
             trace("phase \(value)")
@@ -842,15 +1047,17 @@ struct Home: View {
                             Button("Вернуть исходный вид") { prefs.hidden = []; prefs.order = [:] }
                         }.environment(\.editMode,.constant(.active)).navigationTitle("Главный экран")
                     }
+                    NavigationLink("Люди") { FaceEditor(prefs:prefs,groups:clusters).onAppear { scan.start(photos) } }
                     NavigationLink("Имена в альбомах") { contacts }
                     Button("Начать просмотр заново") { reset = true }
                 }
+                RemovalStats()
                 DiagnosticSection()
                 Section {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"0.6")
+                    LabeledContent("Версия",value:"0.7")
                 }
             }.navigationTitle("Настройки")
         }
@@ -947,6 +1154,7 @@ struct Home: View {
         }
     }
 
+    @State private var atEnd = false
     var mainPage: some View {
         NavigationStack {
             ScrollView {
@@ -967,13 +1175,21 @@ struct Home: View {
                         if status == .limited || status == .authorized {
                             searchBox
                             library
+                            GeometryReader { proxy in
+                                let y = proxy.frame(in:.global).maxY
+                                Color.clear.onAppear { atEnd = y < UIScreen.main.bounds.height }
+                                    .onChange(of:y) { atEnd = $0 < UIScreen.main.bounds.height }
+                            }.frame(height:4)
                         }
                     }
 
                 }.padding()
             }
             .navigationTitle("RazSwipe")
-            .toolbar { Button { reload() } label: { Label("Обновить", systemImage: "arrow.clockwise") }.disabled(loading) }
+            .refreshable { reload() }
+            .simultaneousGesture(DragGesture(minimumDistance:16).onEnded { v in
+                if atEnd && !loading && v.translation.height < -110 && abs(v.translation.width) < 60 { reload() }
+            })
             .fullScreenCover(item: $deck, onDismiss: { reload() }) { Review(deck: $0, index: index, feed: additions) }
         }
     }
@@ -993,7 +1209,7 @@ struct Home: View {
             case "Типы медиа":
                 Text(part).font(.title2.bold())
                 grid(prefs.decks(part,index.categories))
-            default: panel(part,icon:"pawprint",open:$showSubjects,groups:prefs.decks(part,people+names),subjects:true)
+            default: panel(part,icon:"pawprint",open:$showSubjects,groups:prefs.decks(part,people+names+clusters),subjects:true)
             }
         }
     }
@@ -1019,7 +1235,7 @@ struct Home: View {
                 VStack {
                     if groups.isEmpty { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
                     else { grid(groups) }
-                    if subjects { Text("Для поиска по имени привяжите контакт в настройках.").font(.caption).foregroundStyle(.secondary) }
+                    if subjects { Text("Подпишите похожие лица в «Настройки → Люди». Группировка может ошибаться.").font(.caption).foregroundStyle(.secondary) }
                 }.transition(.opacity.combined(with: .scale(scale:0.97,anchor:.top)))
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
@@ -1144,7 +1360,171 @@ struct Decision {
     var newName: String? = nil
 }
 
+
+final class PreviewPool {
+    static let shared = PreviewPool()
+    let cache = NSCache<NSString,UIImage>()
+    var requests = [String:PHImageRequestID]()
+    init() { cache.countLimit = 8; cache.totalCostLimit = 32*1024*1024 }
+    func warm(_ items:[PHAsset]) {
+        let keys = Set(items.map(\.localIdentifier))
+        for id in Array(requests.keys) where !keys.contains(id) {
+            if let ticket = requests.removeValue(forKey:id) { PHImageManager.default().cancelImageRequest(ticket) }
+        }
+        for item in items {
+            let id = item.localIdentifier
+            if cache.object(forKey:id as NSString) != nil || requests[id] != nil { continue }
+            let options = PHImageRequestOptions()
+            options.resizeMode = .fast
+            options.isNetworkAccessAllowed = true
+            requests[id] = PHImageManager.default().requestImage(for:item,targetSize:CGSize(width:960,height:960),contentMode:.aspectFit,options:options) { value,info in
+                DispatchQueue.main.async {
+                    if let image = value {
+                        self.cache.setObject(image,forKey:id as NSString,cost:(image.cgImage?.bytesPerRow ?? 0)*(image.cgImage?.height ?? 0))
+                    }
+                    if info?[PHImageResultIsDegradedKey] as? Bool != true { self.requests.removeValue(forKey:id) }
+                }
+            }
+        }
+    }
+}
+
+final class ThumbCell: UICollectionViewCell {
+    let image = UIImageView()
+    var id = ""
+    var request: PHImageRequestID?
+    override init(frame:CGRect) {
+        super.init(frame:frame)
+        image.contentMode = .scaleAspectFill
+        image.clipsToBounds = true
+        image.backgroundColor = .secondarySystemFill
+        image.frame = contentView.bounds
+        image.autoresizingMask = [.flexibleWidth,.flexibleHeight]
+        contentView.addSubview(image)
+    }
+    required init?(coder:NSCoder) { fatalError() }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        if let request { PHImageManager.default().cancelImageRequest(request) }
+        image.image = nil
+        id = ""
+    }
+}
+
+struct ContactSheet: UIViewRepresentable {
+    let items:[PHAsset]
+    let select:(Int)->Void
+    class GridLayout: UICollectionViewFlowLayout {
+        override func prepare() {
+            if let view = collectionView {
+                let w = max(1,floor((view.bounds.width-9)/10))
+                let side = max(0,(view.bounds.width-w*10-9)/2)
+                if itemSize.width != w { itemSize = CGSize(width:w,height:w) }
+                if sectionInset.left != side { sectionInset = UIEdgeInsets(top:0,left:side,bottom:0,right:side) }
+            }
+            super.prepare()
+        }
+        override func shouldInvalidateLayout(forBoundsChange bounds:CGRect) -> Bool { collectionView?.bounds.width != bounds.width }
+    }
+    class Model: NSObject,UICollectionViewDataSource,UICollectionViewDelegate {
+        var parent:ContactSheet
+        init(_ value:ContactSheet) { parent = value }
+        func collectionView(_ view:UICollectionView,numberOfItemsInSection section:Int) -> Int { parent.items.count }
+        func collectionView(_ view:UICollectionView,didSelectItemAt indexPath:IndexPath) { parent.select(indexPath.item) }
+        func collectionView(_ view:UICollectionView,cellForItemAt indexPath:IndexPath) -> UICollectionViewCell {
+            let cell = view.dequeueReusableCell(withReuseIdentifier:"thumb",for:indexPath) as! ThumbCell
+            let asset = parent.items[indexPath.item]
+            let id = asset.localIdentifier
+            cell.id = id
+            let options = PHImageRequestOptions()
+            options.resizeMode = .fast
+            options.deliveryMode = .fastFormat
+            options.isNetworkAccessAllowed = true
+            cell.request = PHImageManager.default().requestImage(for:asset,targetSize:CGSize(width:128,height:128),contentMode:.aspectFill,options:options) { [weak cell] value,_ in
+                DispatchQueue.main.async { if cell?.id == id { cell?.image.image = value } }
+            }
+            return cell
+        }
+    }
+    func makeCoordinator() -> Model { Model(self) }
+    func makeUIView(context:Context) -> UICollectionView {
+        let layout = GridLayout()
+        layout.minimumLineSpacing = 1
+        layout.minimumInteritemSpacing = 1
+        let view = UICollectionView(frame:.zero,collectionViewLayout:layout)
+        view.register(ThumbCell.self,forCellWithReuseIdentifier:"thumb")
+        view.dataSource = context.coordinator
+        view.delegate = context.coordinator
+        return view
+    }
+    func updateUIView(_ uiView:UICollectionView,context:Context) {
+        let old = context.coordinator.parent.items
+        context.coordinator.parent = self
+        if old.count != items.count || old.first?.localIdentifier != items.first?.localIdentifier { uiView.reloadData() }
+    }
+}
+
+final class ByteCounter: @unchecked Sendable {
+    let lock = NSLock()
+    var bytes: Int64 = 0
+    func add(_ n:Int) { lock.lock(); bytes += Int64(n); lock.unlock() }
+    func value() -> Int64 { lock.lock(); defer { lock.unlock() }; return bytes }
+    static func measure(_ items:[PHAsset]) async -> (Int64,Int) {
+        var sum:Int64 = 0
+        var missing = 0
+        for item in items {
+            let resources = PHAssetResource.assetResources(for:item).filter { [.photo,.video,.pairedVideo,.alternatePhoto].contains($0.type) }
+            var incomplete = resources.isEmpty
+            for resource in resources {
+                let counter = ByteCounter()
+                let result:Int64? = await withCheckedContinuation { continuation in
+                    let options = PHAssetResourceRequestOptions()
+                    options.isNetworkAccessAllowed = false
+                    PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{ counter.add($0.count) }) { error in
+                        continuation.resume(returning:error == nil ? counter.value() : nil)
+                    }
+                }
+                if let result { sum += result } else { incomplete = true }
+            }
+            if incomplete { missing += 1 }
+        }
+        return (sum,missing)
+    }
+}
+
+struct RemovalStats: View {
+    @AppStorage("bytes07") var total = 0
+    @AppStorage("missing07") var missed = 0
+    var body: some View {
+        Section {
+            LabeledContent("Удалено",value:ByteCountFormatter.string(fromByteCount:Int64(total),countStyle:.file))
+        } footer: {
+            Text("Размер оригиналов, отправленных в «Недавно удалённые» с версии 0.7. Место может освободиться позже." + (missed > 0 ? " Не удалось измерить: \(missed)." : ""))
+        }
+    }
+}
+
 struct Review: View {
+    @State private var browsing = true
+    @AppStorage("aspect07") var aspect = 0
+    var overview: some View {
+        VStack(spacing:10) {
+            HStack {
+                Button("Выйти") { apply() }.bold()
+                Spacer()
+                Text(deck.title).font(.headline).lineLimit(1)
+                Spacer()
+                Text("\(Meter(done:deck.done,total:deck.total).percent)%").bold().monospacedDigit()
+            }.padding(.horizontal)
+            ProgressView(value:Meter(done:deck.done,total:deck.total).ratio).tint(.mint).padding(.horizontal)
+            ContactSheet(items:queue) { i in
+                guard queue.indices.contains(i) else { return }
+                if i > 0 { queue = Array(queue[i...]) + Array(queue[..<i]) }
+                browsing = false
+            }
+            Button("Начать просмотр · \(queue.count)") { browsing = false }.buttonStyle(.borderedProminent).disabled(queue.isEmpty)
+        }.padding(.vertical,10)
+    }
     @State var deck: Deck
     let index: LibraryIndex
     let feed: Feed
@@ -1232,7 +1612,7 @@ struct Review: View {
             if item.isFavorite { keys.append("fav") }
             for album in index.membership[id] ?? [] { keys.append("a" + album) }
             for subject in Subject.allCases where (labels[id]?.mask ?? 0) & subject.rawValue != 0 { keys.append(subject.key) }
-            if deck.key.hasPrefix("q") { keys.append(deck.key) }
+            if deck.key.hasPrefix("q") || deck.key.hasPrefix("f") { keys.append(deck.key) }
             removed[id] = keys
         }
         let stars = pairs.filter { $0.1.pick == .star && !$0.0.isFavorite }.map { $0.0 }
@@ -1249,6 +1629,7 @@ struct Review: View {
         Task { @MainActor in
             defer { busy = false }
             do {
+                let volume = await ByteCounter.measure(trash)
                 if !trash.isEmpty || !stars.isEmpty || !existing.isEmpty || !fresh.isEmpty {
                     try await PHPhotoLibrary.shared().performChanges {
                         if !trash.isEmpty { PHAssetChangeRequest.deleteAssets(trash as NSArray) }
@@ -1264,7 +1645,12 @@ struct Review: View {
                         }
                     }
                 }
-                if !trash.isEmpty { History.removed = removed }
+                if !trash.isEmpty {
+                    History.removed = removed
+                    let defaults = UserDefaults.standard
+                    defaults.set(defaults.integer(forKey:"bytes07")+Int(volume.0),forKey:"bytes07")
+                    defaults.set(defaults.integer(forKey:"missing07")+volume.1,forKey:"missing07")
+                }
                 var seen = Set(UserDefaults.standard.stringArray(forKey: "seen") ?? [])
                 seen.formUnion(pairs.map { $0.0.localIdentifier })
                 trace("saved trash=\(trash.count) stars=\(stars.count)")
@@ -1322,12 +1708,46 @@ struct Review: View {
     }
 
     var body: some View {
+        Group {
+            if browsing { overview }
+            else { reviewPage }
+        }
+        .onAppear {
+            if queue.isEmpty && choices.isEmpty { random = deck.random; rebuild() }
+        }
+        .onChange(of: current?.localIdentifier) { _ in warm() }
+        .onChange(of: browsing) { _ in warm() }
+        .onDisappear { PreviewPool.shared.warm([]) }
+        .onReceive(feed.stream) { updated in
+            guard updated.key == deck.key, !busy else { return }
+            let known = Set(deck.photos.map(\.localIdentifier))
+            var more = updated.photos.filter { !known.contains($0.localIdentifier) && allowed.contains(index.types[$0.localIdentifier] ?? .photo) }
+            if random { more.shuffle() }
+            queue.append(contentsOf:more)
+            deck = updated
+            warm()
+        }
+    }
+    func warm() {
+        PreviewPool.shared.warm(Array(queue.dropFirst(choices.count).prefix(4)))
+    }
+    var reviewPage: some View {
         VStack(spacing: 12) {
             HStack {
                 Button("Выйти") { apply() }.bold()
                 Spacer()
                 Text("\(min(choices.count + 1, queue.count))/\(queue.count)").monospacedDigit().bold()
                 Spacer()
+                Menu {
+                    Picker("Формат просмотра",selection:$aspect) {
+                        Text("Оригинал").tag(0)
+                        Text("Заполнить").tag(1)
+                        Text("1:1").tag(2)
+                        Text("4:3").tag(3)
+                        Text("16:9").tag(4)
+                        Text("9:16").tag(5)
+                    }
+                } label: { Image(systemName:"aspectratio").frame(width:36,height:44) }.accessibilityLabel("Формат просмотра")
                 Button { filters = true } label: {
                     Image(systemName: allowed.count == 4 ? "gearshape" : "gearshape.fill").frame(width: 40, height: 44)
                 }.accessibilityLabel("Фильтр медиа")
@@ -1391,20 +1811,6 @@ struct Review: View {
             Text("При выходе выбор применится").font(.footnote).foregroundStyle(.secondary)
         }.padding().disabled(busy).interactiveDismissDisabled()
         .overlay { if busy { ProgressView("Сохранение…").padding().background(.regularMaterial) } }
-        .onAppear {
-            if queue.isEmpty && choices.isEmpty {
-                random = deck.random
-                rebuild()
-            }
-        }
-        .onReceive(feed.stream) { updated in
-            guard updated.key == deck.key, !busy else { return }
-            let known = Set(deck.photos.map(\.localIdentifier))
-            var more = updated.photos.filter { !known.contains($0.localIdentifier) && allowed.contains(index.types[$0.localIdentifier] ?? .photo) }
-            if random { more.shuffle() }
-            queue.append(contentsOf: more)
-            deck = updated
-        }
         .onChange(of: random) { trace("random=\($0)"); rebuild() }
         .onChange(of: filters) { trace("filters open=\($0)") }
         .onChange(of: allowed) { trace("filters count=\($0.count)") }
@@ -1554,6 +1960,7 @@ extension PHAsset {
 }
 
 struct Card: View {
+    @AppStorage("aspect07") var aspect = 0
     let next: PHAsset?
     let asset: PHAsset
     let kind: Kind
@@ -1633,6 +2040,7 @@ struct Card: View {
         token = key
         if kind == .video { loadVideo(key); return }
         if kind == .gif { loadAnimation(key); return }
+        if let preview = PreviewPool.shared.cache.object(forKey:asset.localIdentifier as NSString) { image = preview; ready = asset.localIdentifier }
         let opts = PHImageRequestOptions()
         opts.isNetworkAccessAllowed = true
         opts.deliveryMode = .highQualityFormat
@@ -1640,8 +2048,8 @@ struct Card: View {
         request = PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1600, height: 1600), contentMode: .aspectFit, options: opts) { result, _ in
             DispatchQueue.main.async {
                 guard token == key else { return }
-                image = result
-                failed = result == nil
+                if let result { image = result }
+                failed = image == nil
                 if result != nil { ready = asset.localIdentifier }
             }
         }
@@ -1708,8 +2116,9 @@ struct Card: View {
     @ViewBuilder var front: some View {
         ZStack {
             Color.black
+            if let preview = PreviewPool.shared.cache.object(forKey:asset.localIdentifier as NSString), !loaded { Image(uiImage:preview).resizable().scaledToFit() }
             if let player {
-                Playback(player:player)
+                Playback(player:player).opacity(loaded ? 1 : 0)
                 if !loaded { ProgressView().tint(.white) }
             } else if let animation {
                 AnimatedFrame(source:animation, active:active)
@@ -1722,7 +2131,7 @@ struct Card: View {
                 }
             } else if failed {
                 Button("Загрузить ещё раз") { load() }.buttonStyle(.borderedProminent)
-            } else { ProgressView().tint(.white) }
+            } else if PreviewPool.shared.cache.object(forKey:asset.localIdentifier as NSString) == nil { ProgressView().tint(.white) }
             if loaded && !held {
                 let p = Pick.direction(offset)
                 let progress = Pick.progress(offset)
@@ -1736,9 +2145,18 @@ struct Card: View {
             }
         }
     }
+    func box(_ bounds:CGSize) -> CGSize {
+        if aspect == 0 { return asset.fitted(bounds) }
+        if aspect == 1 { return bounds }
+        let ratio:CGFloat = aspect == 2 ? 1 : aspect == 3 ? 4.0/3 : aspect == 4 ? 16.0/9 : 9.0/16
+        let w = max(1,min(bounds.width,bounds.height*ratio))
+        return CGSize(width:w,height:w/ratio)
+    }
     var stack: some View {
         GeometryReader { geo in
-            let size = asset.fitted(geo.size)
+            let size = box(geo.size)
+            let ratio = CGFloat(max(1,asset.pixelWidth))/CGFloat(max(1,asset.pixelHeight))
+            let fillWidth = max(size.width,size.height*ratio)
             let progress = Pick.progress(offset)
             ZStack {
                 if let next {
@@ -1749,7 +2167,8 @@ struct Card: View {
                         .scaleEffect(reduce ? 1 : 0.89+0.11*progress)
                         .opacity(progress)
                 }
-                front.frame(width:size.width,height:size.height)
+                front.frame(width:fillWidth,height:fillWidth/ratio)
+                    .frame(width:size.width,height:size.height).clipped()
                     .clipShape(RoundedRectangle(cornerRadius:20))
                     .contentShape(Rectangle())
                     .rotationEffect(.degrees(reduce ? 0 : Double(offset.width/32)))
