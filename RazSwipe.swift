@@ -79,7 +79,7 @@ final class UpdateNotice: NSObject, UNUserNotificationCenterDelegate {
 
 @main
 struct RazSwipe: App {
-    init() { _ = ScannerStore.shared }
+    init() { _ = ScannerStore.shared; _ = GroupShelf.shared }
     var body: some Scene { WindowGroup { Home() } }
 }
 
@@ -170,7 +170,7 @@ func cpuIfNeeded(_ request: VNRequest,_ bg: Bool) {
 
 private let softwareContext = CIContext(options:[.useSoftwareRenderer:true,.cacheIntermediates:false])
 enum ScanImage {
-    static func read(_ asset: PHAsset,_ background: Bool) -> UIImage? {
+    static func read(_ asset: PHAsset,_ background: Bool,_ target:CGFloat = 448) -> UIImage? {
         var image: UIImage?
         var cloud = false
         var code = "none"
@@ -182,7 +182,7 @@ enum ScanImage {
             opts.isNetworkAccessAllowed = attempt == 2
             opts.deliveryMode = attempt == 1 ? .fastFormat : .highQualityFormat
             opts.resizeMode = .fast
-            let side: CGFloat = attempt == 1 ? 256 : 448
+            let side: CGFloat = attempt == 1 ? 256 : target
             PHImageManager.default().requestImage(for:asset,targetSize:CGSize(width:side,height:side),contentMode:.aspectFit,options:opts) { value,info in
                 image = value
                 if info?[PHImageResultIsInCloudKey] as? Bool == true { cloud = true }
@@ -331,6 +331,17 @@ enum Vocabulary {
         add("people person human","человек люди"); add("portrait","портрет"); add("selfie","селфи")
         add("cat kitten feline","кошки кошка кот коты котенок животные")
         add("dog puppy canine","собаки собака пес щенок животные")
+        add("cat kitten feline","кошки кошка кот коты котенок кошку кота животные")
+        add("dog puppy canine","собаки собака пес щенок собаку животные")
+        add("motorcar automobile car sedan suv","машина машины машин машину автомобиль автомобили авто транспорт")
+        add("motorbike","мотоцикл мото транспорт")
+        add("reptile lizard gecko","ящерица рептилия рептилии геккон")
+        add("sneaker shoe footwear","обувь кроссовки")
+        add("sun","солнце"); add("moon","луна"); add("rain rainbow","дождь")
+        add("rainbow","радуга"); add("night nighttime","ночь")
+        add("flower flowers blossom","цветы цветок цветов")
+        add("bridge","мост"); add("building","дом дома здание здания архитектура")
+        add("money banknote","деньги"); add("game gaming","игра игры")
         add("horse","лошадь лошади"); add("fish","рыба рыбы"); add("boat ship","лодка корабль")
         add("screen screenshot","скриншот скриншоты"); add("pizza","пицца еда")
         add("guitar","гитара"); add("concert","концерт"); add("stadium","стадион")
@@ -690,7 +701,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-1.beta2-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-1.beta3-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -699,9 +710,10 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 1.beta2 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 1.beta3 iOS \(UIDevice.current.systemVersion)")
             write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
+            write(GroupShelf.shared.summary)
             write("scan registered=\(scan.registrationOK) granted=\(scan.systemTask) running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
         } catch { warning = "Не удалось создать журнал. Проверьте свободное место." }
     }
@@ -721,7 +733,8 @@ final class Diagnostics: ObservableObject {
             }
         }
     }
-    func stop() {
+    @MainActor func stop() {
+        write(GroupShelf.shared.summary)
         write("STOP")
         lock.lock()
         let file = writer
@@ -885,6 +898,430 @@ final class Feed: ObservableObject {
     let stream = PassthroughSubject<Deck,Never>()
     func send(_ value: Deck) { stream.send(value) }
 }
+
+struct NamedGroup: Codable, Identifiable {
+    var id = UUID()
+    var name:String
+    var pet:Bool
+    var examples = [String]()
+    var scores = [String:Float]()
+    var dates = [String:Double]()
+    var hidden = Set<String>()
+    var signature = ""
+    var strict = false
+    var threshold:Float { strict ? 0.63 : 0.52 }
+    var selected:[String] {
+        scores.filter { $0.value >= threshold && !hidden.contains($0.key) }.sorted { $0.value > $1.value }.map(\.key)
+    }
+}
+enum LocalFaces {
+    static func features(_ asset:PHAsset,_ bg:Bool) -> [[Float]]? {
+        guard let detector = Bundle.main.path(forResource:"detect",ofType:"onnx"),
+              let model = Bundle.main.path(forResource:"face",ofType:"onnx"),
+              let photo = ScanImage.read(asset,bg,640) else { return nil }
+        let scale:CGFloat = 640 / max(photo.size.width,photo.size.height,1)
+        let w = max(1,Int((photo.size.width*scale).rounded()))
+        let h = max(1,Int((photo.size.height*scale).rounded()))
+        var bytes = [UInt8](repeating:0,count:w*h*4)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let c = CGContext(data:raw.baseAddress,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            c.translateBy(x:0,y:CGFloat(h))
+            c.scaleBy(x:1,y:-1)
+            UIGraphicsPushContext(c)
+            photo.draw(in:CGRect(x:0,y:0,width:w,height:h))
+            UIGraphicsPopContext()
+            return true
+        }
+        guard ok else { return nil }
+        var values = [Float](repeating:0,count:128*32)
+        let count = RSFaces(detector,model,bytes,Int32(w),Int32(h),&values,32)
+        guard count >= 0 else { trace("ERROR SFace inference code=\(count)"); return nil }
+        return (0..<Int(count)).map { Array(values[($0*128)..<($0*128+128)]) }
+    }
+    static func similarity(_ faces:[[Float]],_ samples:[[Float]]) -> Float {
+        var best:Float = -1
+        for f in faces {
+            for s in samples {
+                var value:Float = 0
+                for i in 0..<128 { value += f[i]*s[i] }
+                best = max(best,value)
+            }
+        }
+        return best
+    }
+}
+@MainActor final class GroupShelf:ObservableObject {
+    static let shared = GroupShelf()
+    @Published var groups = [NamedGroup]()
+    @Published var active:UUID?
+    @Published var lastID:UUID?
+    private var started = Date()
+    private var runID = ""
+    private var report = ""
+    var summary:String {
+        let group = groups.first { $0.id == lastID }
+        let hits = group?.selected.count ?? 0
+        return "SFace \(report) run=\(runID) active=\(active != nil) checked=\(progress)/\(total) matches=\(hits) background=\(granted) elapsed=\(Int(Date().timeIntervalSince(started)))s"
+    }
+    @Published var message = ""
+    @Published var warning = ""
+    @Published var progress = 0
+    @Published var total = 0
+    @Published var granted = false
+    private var worker:Task<Void,Never>?
+    private var token = UUID()
+    private var identifier = "com.ramslolx.razswipe.faces"
+    private var registered = false
+    private var system:BGTask?
+    private var pausedID:UUID? {
+        get { UserDefaults.standard.string(forKey:"pendingFace3").flatMap { UUID(uuidString:$0) } }
+        set { UserDefaults.standard.set(newValue?.uuidString,forKey:"pendingFace3") }
+    }
+    private let file = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("groupsB3.plist")
+    private init() {
+        if FileManager.default.fileExists(atPath:file.path) {
+            do { groups = try PropertyListDecoder().decode([NamedGroup].self,from:Data(contentsOf:file)) }
+            catch { warning = "Не удалось открыть подборки"; failure("groups read",error) }
+        }
+        if #available(iOS 26.0,*) {
+            let bundle = Bundle.main.bundleIdentifier ?? "com.ramslolx.razswipe"
+            for key in Set([bundle + ".faces",identifier]).sorted(by:{ $0.hasPrefix(bundle+".") && !$1.hasPrefix(bundle+".") }) {
+                registered = BGTaskScheduler.shared.register(forTaskWithIdentifier:key,using:.main) { task in
+                    Task { @MainActor in
+                        guard self.active != nil, let job = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success:true); return }
+                        self.system = job
+                        self.granted = true
+                        job.progress.totalUnitCount = Int64(max(1,self.total+1))
+                        job.progress.completedUnitCount = Int64(self.progress)
+                        job.expirationHandler = { Task { @MainActor in
+                            if self.system === job { self.pauseForSystem() }
+                        } }
+                        trace("SFace background granted")
+                    }
+                }
+                if registered { identifier = key; break }
+            }
+        }
+    }
+    func save() {
+        do {
+            try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try PropertyListEncoder().encode(groups).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            warning = ""
+        } catch { warning = "Подборки не сохранены"; failure("groups save",error) }
+    }
+    func stop(_ text:String = "Поиск на паузе") {
+        pausedID = nil
+        trace(summary + " stop=" + text)
+        token = UUID()
+        worker?.cancel(); worker = nil
+        if system == nil && registered { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:identifier) }
+        system?.expirationHandler = nil
+        system?.setTaskCompleted(success:true)
+        system = nil; granted = false
+        active = nil; message = text
+        save()
+    }
+    func pauseForSystem() {
+        guard let id = active else { return }
+        trace("SFace checkpoint \(progress)/\(total)")
+        stop(); pausedID = id
+    }
+    func resume(_ assets:[PHAsset]) {
+        if let id = pausedID, UIApplication.shared.applicationState == .active, !assets.isEmpty, active == nil, UIApplication.shared.isProtectedDataAvailable {
+            start(id,assets)
+        }
+    }
+    func start(_ id:UUID,_ assets:[PHAsset]) {
+        guard active == nil, let group = groups.first(where:{$0.id == id}), !group.pet, !group.examples.isEmpty else { return }
+        pausedID = id
+        active = id; report = ""; lastID = id; started = Date(); runID = String(UUID().uuidString.prefix(8)); message = "Проверяю образцы…"
+        let key = UUID(); token = key
+        let examples = Set(group.examples)
+        let samples = assets.filter { examples.contains($0.localIdentifier) }
+        let labels = ScannerStore.shared.entries
+        var first = [PHAsset](), other = [PHAsset]()
+        for a in assets where a.mediaType == .image && !examples.contains(a.localIdentifier) {
+            if ((labels[a.localIdentifier]?.mask ?? 0) & 3) != 0 { first.append(a) }
+            else { other.append(a) }
+        }
+        let candidates = first + other
+        total = candidates.count; progress = 0
+        if #available(iOS 26.0,*), registered {
+            let req = BGContinuedProcessingTaskRequest(identifier:identifier,title:"RazSwipe",subtitle:"Поиск по лицу")
+            req.strategy = .queue
+            do { try BGTaskScheduler.shared.submit(req) } catch { failure("SFace background",error) }
+        }
+        trace("SFace start samples=\(samples.count) total=\(total) priority=\(first.count)")
+        worker = Task.detached(priority:.utility) {
+            var refs = [[Float]](), signature = ""
+            for a in samples {
+                guard !Task.isCancelled else { return }
+                let vectors = autoreleasepool(invoking:{ LocalFaces.features(a,false) })
+                if let vectors, vectors.count == 1 {
+                    refs.append(vectors[0])
+                    signature += a.localIdentifier + String(a.modificationDate?.timeIntervalSince1970 ?? 0)
+                } else { trace("WARN SFace sample rejected faces=\(vectors?.count ?? -1)") }
+            }
+            trace("SFace samples requested=\(group.examples.count) available=\(samples.count) valid=\(refs.count) threshold=\(group.threshold)")
+            guard !refs.isEmpty else {
+                await self.finish(key,"Нужен снимок с одним хорошо видимым лицом"); return
+            }
+            let reset = signature != group.signature
+            await self.prepare(key,signature,refs.count,group.examples.count)
+            var batch = [String:(Float,Double)]()
+            var skipped = 0, cached = 0, empty = 0, multiple = 0, detected = 0
+            var last = Date()
+            var bg = await MainActor.run { UIApplication.shared.applicationState != .active }
+            for (i,a) in candidates.enumerated() {
+                if Task.isCancelled { return }
+                let identity = a.localIdentifier
+                let stamp = a.modificationDate?.timeIntervalSince1970 ?? 0
+                if !reset && group.dates[identity] == stamp { cached += 1; continue }
+                if let faces = autoreleasepool(invoking:{ LocalFaces.features(a,bg) }) {
+                    if faces.isEmpty { empty += 1 }
+                    if faces.count > 1 { multiple += 1 }
+                    detected += faces.count
+                    batch[identity] = (LocalFaces.similarity(faces,refs),stamp)
+                } else { skipped += 1 }
+                if Date().timeIntervalSince(last) > 1.5 || batch.count >= 128 {
+                    await self.publish(key,batch,i+1,"cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped)")
+                    batch = [:]; last = Date()
+                    bg = await MainActor.run { UIApplication.shared.applicationState != .active }
+                }
+            }
+            await self.publish(key,batch,candidates.count,"cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped)")
+            trace("SFace results total=\(candidates.count) cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped)")
+            await self.finish(key,"Поиск завершён · образцов \(refs.count) из \(group.examples.count) · пропущено \(skipped)")
+        }
+    }
+    func prepare(_ key:UUID,_ signature:String,_ n:Int,_ count:Int) {
+        guard token == key,let i = groups.firstIndex(where:{$0.id == active}) else { return }
+        if groups[i].signature != signature { groups[i].scores = [:]; groups[i].dates = [:]; groups[i].signature = signature }
+        message = "Подходят образцы \(n) из \(count)"
+    }
+    private var checkpoint = Date()
+    func publish(_ key:UUID,_ data:[String:(Float,Double)],_ count:Int,_ stats:String) {
+        guard token == key,let i = groups.firstIndex(where:{$0.id == active}) else { return }
+        report = stats
+        var g = groups[i]
+        for (id,pair) in data {
+            g.dates[id] = pair.1
+            g.scores[id] = pair.0 >= 0.52 ? pair.0 : nil
+        }
+        groups[i] = g
+        progress = count
+        if #available(iOS 26.0,*),let job = system as? BGContinuedProcessingTask {
+            job.progress.completedUnitCount = Int64(count)
+            job.updateTitle("RazSwipe",subtitle:"Поиск по лицу · \(count)/\(total)")
+        }
+        if Date().timeIntervalSince(checkpoint)>20 {
+            save(); checkpoint = Date(); trace(summary + " thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+        }
+    }
+    func finish(_ key:UUID,_ msg:String) {
+        guard token == key else { return }
+        trace("SFace finish \(msg)")
+        if #available(iOS 26.0,*),let job = system as? BGContinuedProcessingTask { job.progress.completedUnitCount = job.progress.totalUnitCount }
+        stop(msg)
+    }
+}
+
+struct GroupTiles: View {
+    @ObservedObject var shelf = GroupShelf.shared
+    let photos:[PHAsset]
+    let index:LibraryIndex
+    let feed:Feed
+    let reload:()->Void
+    @State private var selected:NamedGroup?
+    @State private var create = false
+    @State private var name = ""
+    func add(_ pet:Bool) {
+        let n = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        let group = NamedGroup(name:n.isEmpty ? (pet ? "Питомец" : "Человек") : n,pet:pet)
+        shelf.groups.append(group); shelf.save(); selected = group
+    }
+    var body: some View {
+        VStack {
+            if !shelf.warning.isEmpty { Text(shelf.warning).foregroundStyle(.red) }
+            LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+                ForEach(shelf.groups) { group in
+                    Button { selected = group } label: {
+                        Color.indigo.opacity(0.16).aspectRatio(1,contentMode:.fit)
+                            .overlay {
+                                if let cover = group.examples.first, let a = photos.first(where:{$0.localIdentifier == cover}) {
+                                    Cover(photo:a).id(cover)
+                                } else { Image(systemName:group.pet ? "pawprint" : "person").font(.largeTitle) }
+                            }
+                            .overlay(alignment:.bottomLeading) {
+                                HStack {
+                                    Text(group.name).lineLimit(1).bold()
+                                    Spacer()
+                                    if shelf.active == group.id { ProgressView() }
+                                }.padding(10).background(.ultraThinMaterial)
+                            }.clipShape(RoundedRectangle(cornerRadius:20))
+                    }.buttonStyle(.plain)
+                }
+                Button { name = ""; create = true } label: {
+                    RoundedRectangle(cornerRadius:20).fill(Color.indigo.opacity(0.13)).aspectRatio(1,contentMode:.fit)
+                        .overlay { VStack { Image(systemName:"plus").font(.largeTitle); Text("Альбом") } }
+                }.disabled(!shelf.warning.isEmpty && shelf.groups.isEmpty)
+            }
+        }
+        .alert("Новый альбом RazSwipe",isPresented:$create) {
+            TextField("Имя",text:$name)
+            Button("Человек · поиск по лицу") { add(false) }
+            Button("Питомец · вручную") { add(true) }
+            Button("Отмена",role:.cancel) {}
+        }
+        .sheet(item:$selected,onDismiss:reload) { group in
+            GroupDetail(id:group.id,photos:photos,index:index,feed:feed)
+        }
+    }
+}
+struct GroupDetail: View {
+    let id:UUID
+    let photos:[PHAsset]
+    let index:LibraryIndex
+    let feed:Feed
+    @Environment(\.dismiss) var dismiss
+    @ObservedObject var shelf = GroupShelf.shared
+    @State private var lookup = [String:PHAsset]()
+    @State private var seen = Set<String>()
+    @State private var picked = [PhotosPickerItem]()
+    @State private var notice = ""
+    @State private var name = ""
+    @State private var rename = false
+    @State private var remove = false
+    @State private var found = false
+    @State private var review:Deck?
+    func edit(_ invalidate:Bool = false,_ change:(inout NamedGroup)->Void) {
+        guard let i = shelf.groups.firstIndex(where:{$0.id == id}) else { return }
+        var g = shelf.groups[i]
+        change(&g)
+        if invalidate { g.scores = [:]; g.dates = [:]; g.signature = "" }
+        shelf.groups[i] = g; shelf.save()
+    }
+    func open(_ g:NamedGroup,_ list:[PHAsset],_ offset:Int = 0) {
+        guard list.indices.contains(offset) else { return }
+        review = Deck(title:g.name,photos:Array(list[offset...])+Array(list.prefix(offset)),key:"named"+id.uuidString)
+    }
+    func grid(_ g:NamedGroup,_ ids:[String],_ browsing:Bool) -> some View {
+        let items = ids.compactMap { lookup[$0] }
+        let visible = browsing ? items.filter { !seen.contains($0.localIdentifier) } : items
+        return VStack {
+            if browsing {
+                Button("Проверить · \(visible.count)") { open(g,visible) }
+                    .buttonStyle(.borderedProminent).disabled(visible.isEmpty)
+                if visible.isEmpty && !items.isEmpty { Text("Всё просмотрено") }
+            }
+            ScrollView {
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:5),count:3),spacing:5) {
+                    ForEach(visible,id:\.localIdentifier) { asset in
+                        ZStack(alignment:.topTrailing) {
+                            Color.secondary.opacity(0.1).aspectRatio(1,contentMode:.fit).overlay(Cover(photo:asset)).clipped()
+                                .contentShape(Rectangle()).onTapGesture {
+                                    if browsing,let i = visible.firstIndex(of:asset) { open(g,visible,i) }
+                                }
+                            Button {
+                                let key = asset.localIdentifier
+                                if browsing && !g.pet { trace("SFace user excluded result"); edit { $0.hidden.insert(key) } }
+                                else { edit(true) { $0.examples.removeAll { $0 == key } } }
+                            } label: { Image(systemName:"xmark.circle.fill").font(.title2).foregroundStyle(.white,.black.opacity(0.65)).padding(6) }
+                            .accessibilityLabel("Убрать из подборки").disabled(!browsing && shelf.active == id)
+                        }.clipShape(RoundedRectangle(cornerRadius:10))
+                    }
+                }
+            }
+        }
+    }
+    func detail(_ g:NamedGroup) -> some View {
+        VStack(spacing:10) {
+            if !g.pet {
+                Picker("Раздел",selection:$found) {
+                    Text("Ваши данные").tag(false)
+                    Text("Найденные данные").tag(true)
+                }.pickerStyle(.segmented)
+            }
+            if !found || g.pet {
+                Text(g.pet ? "Ручной альбом питомца. Автопоиска нет." : "Добавьте фото одного человека. На каждом образце должно быть одно чёткое лицо.").font(.footnote).foregroundStyle(.secondary)
+                PhotosPicker(selection:$picked,matching:.images,photoLibrary:.shared()) {
+                    Label("Добавить фото",systemImage:"plus.circle")
+                }.disabled(shelf.active == id || lookup.isEmpty)
+                .onChange(of:picked) { values in
+                    guard !values.isEmpty else { return }
+                    let keys = values.compactMap(\.itemIdentifier).filter { lookup[$0] != nil && !g.examples.contains($0) }
+                    picked = []
+                    if keys.isEmpty { notice = "Фото уже добавлено или недоступно"; return }
+                    notice = ""
+                    edit(true) { group in
+                        for key in keys where !group.examples.contains(key) { group.examples.append(key) }
+                    }
+                }
+                if !notice.isEmpty { Text(notice).font(.caption) }
+            } else {
+                Toggle("Строже",isOn:Binding(get:{g.strict},set:{ value in edit { $0.strict = value } })).font(.subheadline)
+                Text("Проверьте совпадения. Крестик скрывает ошибочный результат.").font(.caption)
+            }
+            if !g.pet {
+                if shelf.active == id {
+                    ProgressView(value:Double(shelf.progress),total:Double(max(1,shelf.total)))
+                    HStack {
+                        Text("\(shelf.progress) / \(shelf.total)").monospacedDigit()
+                        if shelf.granted { Image(systemName:"moon.fill").accessibilityLabel("Фоновая задача активна") }
+                        Spacer()
+                        Button("Пауза") { shelf.stop() }
+                    }
+                } else {
+                    Button(shelf.active == nil ? "Найти по лицу" : "Идёт другой поиск") { found = true; shelf.start(id,photos) }
+                        .buttonStyle(.bordered).disabled(g.examples.isEmpty || shelf.active != nil)
+                }
+                if shelf.lastID == id { Text(shelf.message).font(.caption).foregroundStyle(.secondary) }
+            }
+            grid(g,found && !g.pet ? g.selected : g.examples,found || g.pet)
+        }.padding(.horizontal)
+    }
+    var body: some View {
+        NavigationStack {
+            if let g = shelf.groups.first(where:{$0.id == id}) {
+                detail(g).navigationTitle(g.name).navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement:.cancellationAction) { Button("Выйти") { dismiss() } }
+                    ToolbarItem(placement:.primaryAction) {
+                        Menu {
+                            Button("Переименовать") { name = g.name; rename = true }
+                            if !g.pet { Button("Вернуть скрытые") { trace("SFace restored exclusions"); edit { $0.hidden = [] } } }
+                            Button("Удалить альбом",role:.destructive) { remove = true }
+                        } label: { Image(systemName:"ellipsis.circle") }
+                    }
+                }
+            }
+        }.onAppear {
+            lookup = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a})
+            seen = Set(UserDefaults.standard.stringArray(forKey:"seen") ?? [])
+            if shelf.active == id { found = true }
+        }
+        .alert("Имя",isPresented:$rename) {
+            TextField("Имя",text:$name)
+            Button("Сохранить") {
+                let n = name.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !n.isEmpty { edit { $0.name = n } }
+            }
+            Button("Отмена",role:.cancel) {}
+        }
+        .alert("Удалить альбом из RazSwipe? Снимки останутся в «Фото».",isPresented:$remove) {
+            Button("Удалить",role:.destructive) {
+                if shelf.active == id { shelf.stop() }
+                shelf.groups.removeAll { $0.id == id }; shelf.save(); dismiss()
+            }
+            Button("Отмена",role:.cancel) {}
+        }
+        .fullScreenCover(item:$review,onDismiss:{ seen = Set(UserDefaults.standard.stringArray(forKey:"seen") ?? []) }) {
+            Review(deck:$0,index:index,feed:feed)
+        }
+    }
+}
+
 struct Home: View {
     @AppStorage("scanCloud1") private var cloudScan = false
     @StateObject private var prefs = Preferences()
@@ -906,6 +1343,7 @@ struct Home: View {
         let includeSeen = searchAll
         let catalog = index
         let names = [String:String]()
+        let profiles = batch == nil && !terms.isEmpty ? GroupShelf.shared.groups : []
 
         if batch == nil { searchID = UUID() }
         let token = searchID
@@ -920,6 +1358,10 @@ struct Home: View {
             } else {
 
                 search.reset(source,catalog,names,terms)
+                for profile in profiles {
+                    let name = " " + Vocabulary.normalize(profile.name)
+                    for key in profile.examples + profile.selected { search.base[key,default:""] += name }
+                }
                 for asset in source { search.update(asset.localIdentifier,initial[asset.localIdentifier]) }
             }
             let found = terms.map { term in
@@ -968,7 +1410,7 @@ struct Home: View {
         VStack(spacing: 12) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Машины, город, текст, год…", text: $input)
+                TextField("Имя, альбом, текст, дата…", text: $input)
                     .focused($typing).submitLabel(.search).onSubmit { search() }
                     .onChange(of: input) { text in if text != query { query = "" } }
                 if !input.isEmpty {
@@ -1020,12 +1462,14 @@ struct Home: View {
             if value == .active {
                 Task { await UpdateNotice.shared.schedule() }
                 scan.endTicket()
+                GroupShelf.shared.resume(photos)
                 if PHPhotoLibrary.authorizationStatus(for: .readWrite) != status { reload() }
                 else if scan.resume && !scan.running { scan.start(photos) }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in scan.checkpoint() }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in scan.checkpoint(); GroupShelf.shared.pauseForSystem() }
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if phase == .active { GroupShelf.shared.resume(photos) }
             trace("protected data restored resume=\(scan.resume)")
             if scan.resume && !scan.running && phase == .active { scan.start(photos) }
         }
@@ -1057,7 +1501,7 @@ struct Home: View {
         NavigationStack {
             List {
                 Section {
-                    NavigationLink { SwipeTutorial(photos:photos,index:index,feed:additions) } label: { Label("Инструкция",systemImage:"book.fill") }
+                    NavigationLink { SwipeTutorial() } label: { Label("Инструкция",systemImage:"book.fill") }
                     Picker("Миниатюры",selection:$columns) {
                         Text("Маленькие · 10 в ряд").tag(10)
                         Text("Средние · 7 в ряд").tag(7)
@@ -1086,7 +1530,7 @@ struct Home: View {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"1.beta2")
+                    LabeledContent("Версия",value:"1.beta3")
                 }
             }.navigationTitle("Настройки")
         }
@@ -1138,6 +1582,7 @@ struct Home: View {
                 trace("library loaded \(items.count)")
                 index = catalog
                 photos = items
+                GroupShelf.shared.resume(items)
                 months = sections
                 loading = false
                 refreshResults()
@@ -1236,8 +1681,9 @@ struct Home: View {
             }.zIndex(2)
             if open.wrappedValue {
                 VStack {
-                    if groups.isEmpty { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
+                    if groups.isEmpty && !subjects { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
                     else { grid(groups) }
+                    if subjects { GroupTiles(photos:photos,index:index,feed:additions,reload:reload) }
                 }.transition(.opacity.combined(with: .scale(scale:0.97,anchor:.top)))
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
@@ -1663,35 +2109,52 @@ struct PhotoCrop: View {
 }
 
 struct SwipeTutorial: View {
-    let photos:[PHAsset]
-    let index:LibraryIndex
-    let feed:Feed
-    @State private var deck:Deck?
+    @Environment(\.dismiss) var dismiss
+    @State private var page = 0
+    @State private var drag = CGSize.zero
+    @State private var hint = ""
+    private let actions:[Pick] = [.keep,.star,.album,.trash]
+    private let prompts = ["Вправо · Оставить","Вверх · В избранное","Вниз · В альбом","Влево · В корзину"]
+    private let symbols = ["arrow.right","arrow.up","arrow.down","arrow.left"]
+    func move(_ step:Int) {
+        hint = ""
+        withAnimation(.easeOut(duration:0.2)) { page = min(4,max(0,step)); drag = .zero }
+        trace("tutorial step=\(page)")
+    }
     var body: some View {
-        List {
-            Section("Тренировка на ваших снимках") {
-                Text("Выберите кадр в сетке и попробуйте четыре свайпа. Можно открыть обрезку или отменить свайп кнопкой внизу. В тренировке оригиналы, альбомы и история останутся без изменений.")
-                Button("Начать тренировку") { deck = Deck(title:"Тренировка",photos:Array(photos.prefix(40)),key:"training") }
-                    .disabled(photos.isEmpty)
-                if photos.isEmpty { Text("Для тренировки нужен доступ к медиатеке.").font(.caption) }
+        VStack(spacing:18) {
+            ProgressView(value:Double(page),total:4)
+            Spacer()
+            if page < 4 {
+                Text(prompts[page]).font(.title2.bold())
+                ZStack {
+                    RoundedRectangle(cornerRadius:28).fill(actions[page].color.opacity(0.13))
+                    VStack(spacing:20) {
+                        Image(systemName:"mountain.2.fill").font(.system(size:62))
+                        Image(systemName:symbols[page]).font(.largeTitle.bold())
+                    }.foregroundStyle(actions[page].color)
+                }.frame(maxWidth:270,maxHeight:300).offset(drag)
+                .gesture(DragGesture().onChanged { drag = $0.translation }.onEnded { v in
+                    guard page < 4 else { return }
+                    if max(abs(v.translation.width),abs(v.translation.height)) > 38 && Pick.direction(v.translation) == actions[page] {
+                        move(page+1)
+                    } else { withAnimation { drag = .zero }; hint = "Проведите по стрелке" }
+                })
+                Text(hint.isEmpty ? "Смахните карточку. Это пример." : hint).foregroundStyle(.secondary)
+            } else {
+                Image(systemName:"checkmark.circle.fill").font(.system(size:74)).foregroundStyle(.green)
+                Text("Готово").font(.title.bold())
+                Text("↶ возвращает кадр. «Выйти» применяет свайпы.").multilineTextAlignment(.center)
             }
-            Section("Свайпы") {
-                ForEach(Pick.allCases,id:\.self) { p in
-                    Label(p.rawValue,systemImage:p.icon).foregroundStyle(p.color)
-                        .badge(Text(p == .trash ? "Влево" : p == .keep ? "Вправо" : p == .star ? "Вверх" : "Вниз"))
-                }
+            Spacer()
+            HStack {
+                Button("Назад") { move(page-1) }.disabled(page == 0)
+                Spacer()
+                Button(page == 4 ? "Завершить" : "Далее") { if page == 4 { dismiss() } else { move(page+1) } }.buttonStyle(.borderedProminent)
             }
-            Section("Обычный просмотр") {
-                Text("Нажмите «Выйти», чтобы применить решения и вернуться к сетке. Подтвердите удаление в iOS. Второй выход вернёт на главный экран.")
-                Text("Для обычных фото и скриншотов нажмите кнопку обрезки вверху. Выберите пропорции, передвиньте рамку и сохраните. Это изменение применяется сразу. Для возврата оригинала откройте «Фото».")
-                Text("Удерживайте Live Photo. Перематывайте видео ползунком и переключайте звук кнопкой динамика.")
-            }
-            Section("Поиск") {
-                Text("Введите «город», «кошки», название альбома или «декабрь 2026». Добавляйте слова, чтобы сузить результаты. Если уже смотрели снимок, включите «Включая просмотренные».")
-                Text("Откройте приложение для уточнения меток. Если остались пропуски, разрешите загрузку из iCloud в настройках и нажмите «Повторить».")
-            }
-        }.navigationTitle("Инструкция")
-        .fullScreenCover(item:$deck) { Review(deck:$0,index:index,feed:feed) }
+        }.padding().navigationTitle("Инструкция").navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Закрыть") { dismiss() } } }
+        .onAppear { trace("tutorial open") }.onDisappear { trace("tutorial exit step=\(page)") }
     }
 }
 
@@ -1716,12 +2179,7 @@ struct Review: View {
     @State private var browsing = true
     @State private var cropping = false
     @State private var revision = UUID()
-    var practice:Bool { deck.key == "training" }
-    var lesson:String {
-        let steps = ["Влево — в корзину","Вправо — оставить","Вверх — в избранное","Вниз — выбрать альбом","Нажмите ↶ внизу, чтобы вернуть кадр"]
-        let last = choices.last.map { "Выбрано «" + $0.pick.rawValue + "». " } ?? ""
-        return last + steps[min(choices.count,4)]
-    }
+
     func updated(_ asset:PHAsset) {
         let id = asset.localIdentifier
         PreviewPool.shared.cache.removeObject(forKey:id as NSString)
@@ -1741,7 +2199,7 @@ struct Review: View {
             }.padding(.horizontal)
             ProgressView(value:Meter(done:deck.done,total:deck.total).ratio).tint(.mint).padding(.horizontal)
             if queue.isEmpty { Spacer(); Text("Всё просмотрено").foregroundStyle(.secondary); Spacer() }
-            if practice { Text("Коснитесь миниатюры. Это тренировка на ваших файлах, все изменения отключены.").font(.footnote).foregroundStyle(.secondary).padding(.horizontal) }
+
             ContactSheet(items:queue) { i in
                 guard queue.indices.contains(i) else { return }
                 if i > 0 { queue = Array(queue[i...]) + Array(queue[..<i]) }
@@ -1814,7 +2272,7 @@ struct Review: View {
     }
     func choose(_ pick: Pick) {
         guard !busy, let asset = current, ready == asset.localIdentifier else { return }
-        if !practice && (pick == .trash && !asset.canPerform(.delete) || pick == .star && !asset.isFavorite && !asset.canPerform(.properties)) {
+        if (pick == .trash && !asset.canPerform(.delete) || pick == .star && !asset.isFavorite && !asset.canPerform(.properties)) {
             error = "iOS не разрешает это действие для этого файла."
             return
         }
@@ -1823,7 +2281,7 @@ struct Review: View {
         else { record(Decision(pick: pick)) }
     }
     func apply() {
-        if practice { returnToGrid(saved:false); return }
+
         guard !busy else { return }
         trace("exit decisions=\(choices.count)")
         if choices.isEmpty { returnToGrid(saved:false); return }
@@ -1889,7 +2347,7 @@ struct Review: View {
     var albumSheet: some View {
         NavigationStack {
             List {
-                if practice { Text("Тренировка. Альбомы не изменятся.") }
+
                 Section("Создать при выходе") {
                     HStack {
                         TextField("Название альбома", text: $newName)
@@ -1928,19 +2386,13 @@ struct Review: View {
                     trace("undo")
                     _ = choices.popLast()
                 } label: {
-                    VStack(spacing:5) {
-                        Image(systemName:"arrow.uturn.backward").font(.title3.bold()).frame(width:48,height:48).background(Color.secondary.opacity(0.13),in:Circle())
-                        Text("Назад").font(.caption)
-                        Text(" ").font(.caption.bold())
-                    }.frame(maxWidth:.infinity)
+                    Label("Назад",systemImage:"arrow.uturn.backward").font(.footnote.weight(.semibold))
+                        .padding(.horizontal,15).padding(.vertical,7).background(.thinMaterial,in:Capsule()).frame(minHeight:44)
                 }.accessibilityLabel("Отменить свайп").disabled(choices.isEmpty)
     }
     var controls: some View {
         HStack(spacing: 2) {
             ForEach(Pick.allCases, id: \.self) { p in
-                if p == .album {
-                    undoButton
-                }
                 Button { trace("action button"); choose(p) } label: {
                     VStack(spacing: 5) {
                         Image(systemName: p.icon).font(.title3).frame(width: 48, height: 48)
@@ -2011,7 +2463,7 @@ struct Review: View {
                         .font(.subheadline)
                 }
             }
-            if practice { Text(lesson).font(.footnote.bold()).foregroundStyle(.indigo).multilineTextAlignment(.center) }
+
             if let asset = current {
                 if let date = asset.creationDate {
                     Text(date.formatted(date:.long,time:.shortened)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
@@ -2042,12 +2494,13 @@ struct Review: View {
                 Spacer()
             }
             controls
+            undoButton.padding(.vertical,-6)
             let progress = Meter(done: deck.done + choices.count, total: deck.total)
             HStack(spacing: 10) {
                 ProgressView(value: progress.ratio).tint(.mint)
                 Text("\(progress.percent)%").font(.subheadline.bold()).monospacedDigit()
             }.animation(.easeOut(duration: 0.22), value: progress.done)
-            Text(practice ? "Тренировка · изменения не сохраняются" : "Свайпы применятся при выходе").font(.footnote).foregroundStyle(.secondary)
+
         }.padding().disabled(busy).interactiveDismissDisabled()
         .overlay { if busy { ProgressView("Сохранение…").padding().background(.regularMaterial) } }
         .onChange(of: random) { trace("random=\($0)"); rebuild() }
@@ -2059,7 +2512,7 @@ struct Review: View {
             if lastSelection != allowed { rebuild(); lastSelection = allowed }
         }) { filterSheet }
         .sheet(isPresented:$cropping) {
-            if let asset = current { PhotoCrop(asset:asset,practice:practice,done:updated) }
+            if let asset = current { PhotoCrop(asset:asset,practice:false,done:updated) }
         }
         .sheet(isPresented: $selecting) { albumSheet }
         .alert("Изменения не сохранены", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) {
