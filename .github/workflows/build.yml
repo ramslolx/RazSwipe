@@ -19,14 +19,39 @@ jobs:
         run: |
           xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
           if [ -n "$xcode" ]; then echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"; fi
+      - name: Test progress and history
+        run: |
+          cat > ProgressTest.swift <<'SWIFT'
+          import Foundation
+          struct PHAsset { let localIdentifier: String; var creationDate: Date? = nil }
+          enum Kind { case photo }
+          SWIFT
+          sed -n '/^struct Deck:/,/^struct Ring:/p' RazSwipe.swift | sed '$d' >> ProgressTest.swift
+          cat >> ProgressTest.swift <<'SWIFT'
+          let a = PHAsset(localIdentifier: "a")
+          let b = PHAsset(localIdentifier: "b")
+          UserDefaults.standard.set(["a","c"], forKey: "seen")
+          History.removed = ["c":["all","m202612","k2","a1"]]
+          let h = History([a,b])
+          let all = h.make("all","All",[a,b])
+          precondition(all.done == 2 && all.total == 3 && all.photos.first?.localIdentifier == "b")
+          precondition(h.months([a,b]).first!.finished)
+          precondition(h.make("a1","Album",[]).finished)
+          precondition(!h.make("k1","Video",[]).finished)
+          precondition(Meter(done: 999, total: 1000).percent == 99)
+          precondition(Meter(done: 0, total: 0).percent == 0)
+          precondition(Meter(done: 3, total: 3).percent == 100)
+          precondition(History([a,b,PHAsset(localIdentifier:"c")]).missing.isEmpty)
+          SWIFT
+          swift ProgressTest.swift
       - run: bash build.sh
       - name: Verify iPhone binary
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 0.3
+      - name: Publish RazSwipe 0.4
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.3 >/dev/null 2>&1; then exit 0; fi
-          gh release create v0.3 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.3" --notes "iPhone · iOS 16+. Видео, GIF, фильтры, порядок просмотра и две темы иконки. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v0.4 >/dev/null 2>&1; then exit 0; fi
+          gh release create v0.4 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.4" --notes "iPhone · iOS 16+. Прогресс разбора по разделам, прозрачное стекло и локальный поиск людей и животных. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
