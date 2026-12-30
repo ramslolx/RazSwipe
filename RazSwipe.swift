@@ -5,8 +5,7 @@ import CoreML
 import PhotosUI
 import SQLite3
 import Combine
-import Contacts
-import ContactsUI
+import CoreImage
 import BackgroundTasks
 import AVFoundation
 import ImageIO
@@ -122,6 +121,7 @@ func cpuIfNeeded(_ request: VNRequest,_ bg: Bool) {
     } else { request.usesCPUOnly = true }
 }
 
+private let softwareContext = CIContext(options:[.useSoftwareRenderer:true,.cacheIntermediates:false])
 enum Subject: Int, CaseIterable {
     case person = 1, group = 2, cat = 4, dog = 8
     var key: String { "s\(rawValue)" }
@@ -133,7 +133,7 @@ enum Subject: Int, CaseIterable {
         case .dog: return "Собаки"
         }
     }
-    static func classify(_ asset: PHAsset, background: Bool) -> Finding? {
+    static func classify(_ asset: PHAsset, background: Bool, position:Int, visionFailed: inout Bool) -> Finding? {
         let opts = PHImageRequestOptions()
         opts.isSynchronous = true
         opts.isNetworkAccessAllowed = false
@@ -142,7 +142,7 @@ enum Subject: Int, CaseIterable {
         var image: UIImage?
         PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 448, height: 448),
             contentMode: .aspectFit, options: opts) { value, _ in image = value }
-        guard let image, let cg = image.cgImage else { return nil }
+        guard let image, let cg = image.cgImage else { trace("thumbnail unavailable item=\(position) bg=\(background)"); return nil }
         let orientation: CGImagePropertyOrientation
         switch image.imageOrientation {
         case .down: orientation = .down
@@ -158,9 +158,21 @@ enum Subject: Int, CaseIterable {
         let pets = VNRecognizeAnimalsRequest()
         let tags = VNClassifyImageRequest()
         for request in [tags, pets, faces] as [VNRequest] { cpuIfNeeded(request,background) }
+        let options: [VNImageOption:Any] = background ? [.ciContext:softwareContext] : [:]
+        let handler = VNImageRequestHandler(cgImage:cg,orientation:orientation,options:options)
+        let started = Date()
         do {
-            try VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([faces, pets, tags])
-        } catch { failure("vision",error); return nil }
+            if background {
+                for (stage,request) in zip(["faces","pets","tags"],[faces,pets,tags] as [VNRequest]) {
+                    do { try handler.perform([request]) }
+                    catch {
+                        failure("vision stage=\(stage) item=\(position) cpu=true ms=\(Int(Date().timeIntervalSince(started)*1000))",error)
+                        visionFailed = true
+                        return nil
+                    }
+                }
+            } else { try handler.perform([faces,pets,tags]) }
+        } catch { failure("vision combined item=\(position) cpu=false",error); visionFailed = true; return nil }
         let count = faces.results?.count ?? 0
         var mask = count > 1 ? Subject.group.rawValue : (count == 1 ? Subject.person.rawValue : 0)
         for observation in pets.results ?? [] {
@@ -176,7 +188,7 @@ enum Subject: Int, CaseIterable {
             text.recognitionLanguages = ["ru-RU","en-US"]
             text.usesLanguageCorrection = false
             cpuIfNeeded(text,background)
-            try? VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([text])
+            do { try handler.perform([text]) } catch { failure("ocr item=\(position) bg=\(background)",error) }
             let lines = (text.results ?? []).prefix(14).compactMap { $0.topCandidates(1).first?.string }
             words += " " + Vocabulary.normalize(String(lines.joined(separator:" ").prefix(480)))
         }
@@ -242,7 +254,7 @@ final class FaceBank {
             req.regionOfInterest = box.insetBy(dx:-box.width*0.08,dy:-box.height*0.08).intersection(CGRect(x:0,y:0,width:1,height:1))
             req.imageCropAndScaleOption = .centerCrop
             do {
-                try VNImageRequestHandler(cgImage:cg,orientation:orientation,options:[:]).perform([req])
+                try VNImageRequestHandler(cgImage:cg,orientation:orientation,options:bg ? [.ciContext:softwareContext] : [:]).perform([req])
                 if let feature = req.results?.first as? VNFeaturePrintObservation, let key = match(feature,excluding:ids) { ids.insert(key) }
             } catch { failure("face print",error) }
         }
@@ -295,6 +307,17 @@ struct FaceEditor: View {
                 }
             }
             if groups.isEmpty { Text("Для поиска лиц раскройте «Люди и животные» на главном экране.") }
+            if !prefs.names.isEmpty {
+                Section("Старые привязки к альбомам") {
+                    ForEach(prefs.names.keys.sorted(),id:\.self) { key in
+                        HStack {
+                            Text(prefs.names[key] ?? "")
+                            Spacer()
+                            Button("Отвязать") { prefs.names.removeValue(forKey:key) }
+                        }
+                    }
+                }
+            }
             if !prefs.faces.removed.isEmpty { Button("Вернуть удалённые группы") { prefs.faces.removed = [] } }
         }.navigationTitle("Люди").navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge:.bottom) {
@@ -508,7 +531,7 @@ final class IncrementalSearch {
                     job.progress.totalUnitCount = Int64(max(1,self.total))
                     job.progress.completedUnitCount = Int64(self.count)
                     trace("background granted")
-                    job.expirationHandler = { Task { @MainActor in self.stop(automatic: true) } }
+                    job.expirationHandler = { Task { @MainActor in trace("system expiration or cancellation"); if self.continuous === job { self.stop(automatic: true) } } }
                     self.endTicket()
                 }
                 }
@@ -530,6 +553,8 @@ final class IncrementalSearch {
     }
     func finish(_ success: Bool) {
         if #available(iOS 26.0, *), registered && continuous == nil { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
+        trace("task finish success=\(success) granted=\(systemTask) count=\(count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+        continuous?.expirationHandler = nil
         continuous?.setTaskCompleted(success: success)
         systemTask = false
         continuous = nil
@@ -567,27 +592,42 @@ final class IncrementalSearch {
         worker = Task.detached(priority: .utility) { [weak self] in
             var batch = [String:Finding]()
             var skipped = 0
-            var blocked = 0
             var last = Date()
             defer { ScanDB.shared.save(batch) }
             for (i,asset) in todo.enumerated() {
                 if Task.isCancelled { return }
-                let bg = await MainActor.run { UIApplication.shared.applicationState != .active }
-                if let result = autoreleasepool(invoking: { Subject.classify(asset,background:bg) }) {
-                    batch[asset.localIdentifier] = result
-                    blocked = 0
-                } else {
-                    skipped += 1
-                    blocked = bg ? blocked+1 : 0
-                    if blocked >= 3 {
-                        trace("background unavailable; checkpoint")
-                        let ok = ScanDB.shared.save(batch)
-                        await self?.publish(batch,token,todo.count-i-1,skipped,ok)
-                        batch = [:]
+                var retry = 0
+                while !Task.isCancelled {
+                    let state = await MainActor.run { UIApplication.shared.applicationState.rawValue }
+                    if state == UIApplication.State.inactive.rawValue && retry == 0 {
+                        try? await Task.sleep(nanoseconds:500_000_000)
+                    }
+                    let bg = await MainActor.run { UIApplication.shared.applicationState != .active }
+                    var failed = false
+                    if let result = autoreleasepool(invoking: { Subject.classify(asset,background:bg,position:i,visionFailed:&failed) }) {
+                        batch[asset.localIdentifier] = result
+                        if retry > 0 { trace("vision recovered item=\(i) retries=\(retry)") }
+                        break
+                    }
+                    if !failed || !bg { skipped += 1; break }
+                    let ok = ScanDB.shared.save(batch)
+                    await self?.publish(batch,token,todo.count-i,skipped,ok)
+                    batch = [:]
+                    retry += 1
+                    if retry > 5 {
+                        trace("background unavailable after retries; checkpoint item=\(i)")
                         await self?.suspendScan(token)
                         return
                     }
+                    let delay = min(16,1 << retry)
+                    trace("vision retry item=\(i) attempt=\(retry) delay=\(delay)s")
+                    for _ in 0..<(delay*4) {
+                        if Task.isCancelled { return }
+                        if await MainActor.run(body:{ UIApplication.shared.applicationState == .active }) { break }
+                        try? await Task.sleep(nanoseconds:250_000_000)
+                    }
                 }
+                if Task.isCancelled { return }
                 let final = i+1 == todo.count
                 if final || batch.count >= 96 || Date().timeIntervalSince(last) > 1.2 || i == 0 {
                     let ok = ScanDB.shared.save(batch)
@@ -644,7 +684,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-0.7-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-0.8-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -653,9 +693,10 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 0.7 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 0.8 iOS \(UIDevice.current.systemVersion)")
+            write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
-            write("scan running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
+            write("scan registered=\(scan.registrationOK) granted=\(scan.systemTask) running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
         } catch { warning = "Не удалось создать журнал. Проверьте свободное место." }
     }
     func write(_ message:String) {
@@ -695,7 +736,9 @@ final class Diagnostics: ObservableObject {
 func trace(_ message: String) { Diagnostics.shared.write(message) }
 func failure(_ operation:String, _ error: Error?) {
     let code = error.map { ($0 as NSError).domain + " " + String(($0 as NSError).code) } ?? "unknown"
-    trace("ERROR \(operation) \(code)")
+    let underlying = (error as NSError?)?.userInfo[NSUnderlyingErrorKey] as? NSError
+    let detail = underlying.map { " underlying=\($0.domain)/\($0.code)" } ?? ""
+    trace("ERROR \(operation) \(code)\(detail)")
 }
 
 struct DiagnosticSection: View {
@@ -704,9 +747,9 @@ struct DiagnosticSection: View {
         Section {
             Toggle("Запись действий и ошибок", isOn:Binding(get:{journal.active},set:{ enabled in
                 if enabled { journal.start() } else { journal.stop() }
-            }))
+            })).tint(.red).foregroundStyle(.red)
             if journal.active {
-                Button("Остановить и сохранить журнал") { journal.stop() }
+                Button("⏺  Остановить и сохранить журнал") { journal.stop() }.tint(.red)
             }
             if !journal.warning.isEmpty { Text(journal.warning).foregroundStyle(.red) }
             ForEach(journal.files,id:\.self) { file in
@@ -714,27 +757,9 @@ struct DiagnosticSection: View {
                     Label(file.lastPathComponent,systemImage:"square.and.arrow.up").font(.caption)
                 }.swipeActions { Button("Удалить",role:.destructive) { journal.remove(file) } }
             }
-        } header: { Text("Диагностика") }
+        } header: { Text("Диагностика").foregroundStyle(.red) }
         footer: { Text("Записываются события RazSwipe, время, счётчики и коды ошибок. Без фото, имён и текста поиска. После остановки нажмите файл и выберите «Сохранить в Файлы».") }
     }
-}
-
-struct ContactChooser: UIViewControllerRepresentable {
-    let select: (String) -> Void
-    class Delegate: NSObject, CNContactPickerDelegate {
-        let select: (String) -> Void
-        init(_ select: @escaping (String) -> Void) { self.select = select }
-        func contactPicker(_ picker: CNContactPickerViewController, didSelect contact: CNContact) {
-            select(CNContactFormatter.string(from: contact, style: .fullName) ?? contact.organizationName)
-        }
-    }
-    func makeCoordinator() -> Delegate { Delegate(select) }
-    func makeUIViewController(context: Context) -> CNContactPickerViewController {
-        let picker = CNContactPickerViewController()
-        picker.delegate = context.coordinator
-        return picker
-    }
-    func updateUIViewController(_ controller: CNContactPickerViewController, context: Context) {}
 }
 
 final class Preferences: ObservableObject {
@@ -866,8 +891,6 @@ struct Home: View {
     @State private var results = [Deck]()
     @State private var clusters = [Deck]()
     @State private var people = [Deck]()
-    @State private var picking = false
-    @State private var selectedAlbum = ""
     @State private var showRecent = true
     @State private var homeTab = 0
     @FocusState private var typing: Bool
@@ -992,11 +1015,11 @@ struct Home: View {
             settings.tabItem { Label("Настройки", systemImage:"gearshape.fill") }.tag(1)
         }
         .onAppear { reload() }
-        .onChange(of: homeTab) { trace("tab \($0)"); refreshResults() }
+        .onChange(of: homeTab) { endManage(); trace("tab \($0)"); refreshResults() }
         .onChange(of: prefs.faces) { _ in refreshResults() }
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)) { _ in trace("WARN memory pressure") }
         .onChange(of: phase) { value in
-            trace("phase \(value)")
+            trace("phase \(value) granted=\(scan.systemTask) running=\(scan.running) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
             if value == .inactive || value == .background { scan.background() }
             if value == .active {
                 scan.endTicket()
@@ -1006,18 +1029,12 @@ struct Home: View {
         }
         .onReceive(scan.updates) { batch in refreshResults(batch) }
         .onChange(of: showSubjects) { open in
-            if open { scan.start(photos); refreshResults() }
+            if open { scan.start(photos); refreshResults() } else { endManage() }
         }
         .onChange(of: prefs.recent) { _ in refreshResults() }
         .onChange(of: prefs.names) { _ in trace("contact link changed"); refreshResults() }
         .onChange(of:prefs.hidden) { _ in trace("layout visibility") }
         .onChange(of:prefs.order) { _ in trace("layout order") }
-        .sheet(isPresented: $picking) {
-            ContactChooser { name in
-                if !name.isEmpty { prefs.names[selectedAlbum] = name }
-                picking = false
-            }
-        }
         .alert("Сбросить историю просмотра?", isPresented: $reset) {
             Button("Сбросить", role: .destructive) {
                 trace("history reset")
@@ -1048,7 +1065,6 @@ struct Home: View {
                         }.environment(\.editMode,.constant(.active)).navigationTitle("Главный экран")
                     }
                     NavigationLink("Люди") { FaceEditor(prefs:prefs,groups:clusters).onAppear { scan.start(photos) } }
-                    NavigationLink("Имена в альбомах") { contacts }
                     Button("Начать просмотр заново") { reset = true }
                 }
                 RemovalStats()
@@ -1057,37 +1073,11 @@ struct Home: View {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"0.7")
+                    LabeledContent("Версия",value:"0.8")
                 }
             }.navigationTitle("Настройки")
         }
     }
-    var contacts: some View {
-        List {
-            Text("Выберите альбом и укажите контакт. Все файлы альбома появятся под его именем. Имена из «Людей» Apple автоматически не импортируются.").font(.footnote)
-            ForEach(index.albums,id:\.localIdentifier) { album in
-                let key = "a"+album.localIdentifier
-                HStack {
-                    Button {
-                        selectedAlbum = key
-                        picking = true
-                    } label: {
-                        VStack(alignment:.leading) {
-                            Text(album.localizedTitle ?? "Альбом")
-                            Text(prefs.names[key] ?? "Привязать контакт").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.buttonStyle(.borderless)
-                    Spacer()
-                    if prefs.names[key] != nil {
-                        Button { prefs.names.removeValue(forKey:key) } label: { Image(systemName:"xmark.circle").symbolRenderingMode(.monochrome) }
-                            .buttonStyle(.borderless).accessibilityLabel("Убрать привязку")
-                    }
-                }
-            }
-            if index.albums.isEmpty { Text("Создайте альбом в «Фото» и добавьте в него снимки человека.") }
-        }.navigationTitle("Имена в альбомах")
-    }
-
     @State private var index = LibraryIndex()
     @State private var expanded = false
     @State private var showSubjects = false
@@ -1213,6 +1203,74 @@ struct Home: View {
             }
         }
     }
+    @State private var managing = false
+    @State private var chosen = [String]()
+    @State private var editName = ""
+    @State private var naming = false
+    @State private var removing = false
+    @State private var frozen = [Deck]()
+    func endManage() {
+        managing = false
+        frozen = []
+        chosen = []
+    }
+    var manageFaces: some View {
+        VStack {
+            HStack {
+                Text("Выбрано \(chosen.count)").font(.caption)
+                Spacer()
+                Button("Объединить") {
+                    guard let first = chosen.first else { return }
+                    var rules = prefs.faces
+                    for key in chosen.dropFirst() { rules.merged[key] = first }
+                    trace("faces merge count=\(chosen.count)")
+                    prefs.faces = rules
+                    endManage()
+                }.disabled(chosen.count < 2)
+                Button {
+                    if let first = chosen.first { editName = prefs.faces.titles[first] ?? ""; naming = true }
+                } label: { Image(systemName:"pencil").frame(width:36,height:44) }
+                .disabled(chosen.count != 1).accessibilityLabel("Переименовать")
+                Button(role:.destructive) { removing = true } label: {
+                    Image(systemName:"trash").frame(width:36,height:44)
+                }.disabled(chosen.isEmpty)
+            }
+            Text("При объединении сохраняется имя первой выбранной группы.").font(.caption).foregroundStyle(.secondary)
+            LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:10) {
+                ForEach(frozen,id:\.key) { group in
+                    Button {
+                        if let i = chosen.firstIndex(of:group.key) { chosen.remove(at:i) }
+                        else { chosen.append(group.key) }
+                    } label: {
+                        Tile(group:group,wide:false).overlay(alignment:.topLeading) {
+                            Image(systemName:chosen.contains(group.key) ? "checkmark.circle.fill":"circle")
+                                .font(.title).foregroundStyle(.white,.blue).background(.black.opacity(0.35),in:Circle()).padding(10)
+                        }.overlay(RoundedRectangle(cornerRadius:20).stroke(chosen.contains(group.key) ? Color.blue : Color.clear,lineWidth:3))
+                    }.buttonStyle(PressStyle())
+                }
+            }
+        }
+        .alert("Имя человека",isPresented:$naming) {
+            TextField("Имя",text:$editName)
+            Button("Сохранить") {
+                if let key = chosen.first {
+                    let value = editName.trimmingCharacters(in:.whitespacesAndNewlines)
+                    prefs.faces.titles[key] = value.isEmpty ? nil : value
+                    trace("faces rename")
+                }
+                endManage()
+            }
+            Button("Отмена",role:.cancel) {}
+        }
+        .confirmationDialog("Убрать группы из RazSwipe? Снимки останутся в медиатеке.",isPresented:$removing,titleVisibility:.visible) {
+            Button("Убрать группы",role:.destructive) {
+                trace("faces hide count=\(chosen.count)")
+                prefs.faces.removed.formUnion(chosen)
+                endManage()
+            }
+        }
+    }
+
     func panel(_ title: String, icon: String, open: Binding<Bool>, groups: [Deck], subjects: Bool = false) -> some View {
         VStack(spacing: 10) {
             HStack {
@@ -1224,6 +1282,12 @@ struct Home: View {
                         Image(systemName: "chevron.down").rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
                     }.padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                if subjects && open.wrappedValue && (managing || !clusters.isEmpty) {
+                    Button(managing ? "Отмена" : "Выделить") {
+                        if managing { endManage() }
+                        else { frozen = clusters; managing = true }
+                    }.font(.subheadline.bold()).frame(minHeight:44)
+                }
                 if title == "Ранее искали" {
                     Button(role:.destructive) {
                         if !prefs.recent.isEmpty { withAnimation(animation) { trace("recent remove"); prefs.recent.removeFirst() } }
@@ -1233,9 +1297,10 @@ struct Home: View {
             }.zIndex(2)
             if open.wrappedValue {
                 VStack {
-                    if groups.isEmpty { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
+                    if subjects && managing { manageFaces }
+                    else if groups.isEmpty { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
                     else { grid(groups) }
-                    if subjects { Text("Подпишите похожие лица в «Настройки → Люди». Группировка может ошибаться.").font(.caption).foregroundStyle(.secondary) }
+                    if subjects && !managing { Text("Нажмите «Выделить», чтобы подписать или объединить группы лиц.").font(.caption).foregroundStyle(.secondary) }
                 }.transition(.opacity.combined(with: .scale(scale:0.97,anchor:.top)))
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
