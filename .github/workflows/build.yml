@@ -104,9 +104,3 @@ jobs:
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 1.beta2
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view v1.beta2 >/dev/null 2>&1; then exit 0; fi
-          gh release create v1.beta2 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta2" --notes "iPhone · iOS 16+. Обрезка фото, поиск по словам и датам, тренировка на ваших кадрах. Персональные подборки убраны. Обрезка сохраняется отдельно сразу. Решения по свайпам применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
