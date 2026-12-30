@@ -48,15 +48,39 @@ jobs:
           precondition(Meter(done: 3, total: 3).percent == 100)
           precondition(History([a,b,PHAsset(localIdentifier:"c")]).missing.isEmpty)
           SWIFT
+          echo 'import SQLite3' >> ProgressTest.swift
+          sed -n '/^struct Finding:/,/^}/p; /^final class ScanDB {/,/^}/p; /^enum Subject:/,/static func classify/p' RazSwipe.swift | sed 's/    static func classify.*/}/' >> ProgressTest.swift
+          sed -n '/^final class IncrementalSearch {/,/^}/p' RazSwipe.swift | sed '/    func reset(/,/^    }/d' >> ProgressTest.swift
+          cat >> ProgressTest.swift <<'SWIFT'
+          let engine = IncrementalSearch()
+          engine.terms = [("машины",["машины"])]
+          for page in 0..<300 {
+              var set = [String:Finding]()
+              for i in page*100..<(page+1)*100 {
+                  let f = Finding(mask:i%3==0 ? 4:0,words:i%2==0 ? "машины":"город",modified:1)
+                  let id = String(i)
+                  engine.positions[id] = i
+                  engine.update(id,f)
+                  set[id] = f
+              }
+              precondition(ScanDB.shared.save(set))
+              precondition(engine.hits["машины"]?.count == (page+1)*50)
+          }
+          precondition(ScanDB.shared.read().count == 30000)
+          precondition(engine.subjects[4]?.count == 10000)
+          engine.update("0",Finding(mask:0,words:"город",modified:2))
+          precondition(engine.hits["машины"]?.count == 14999)
+          print("30k incremental test passed")
+          SWIFT
           swift ProgressTest.swift
       - run: bash -x build.sh
       - name: Verify iPhone binary
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 0.5
+      - name: Publish RazSwipe 0.6
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.5 >/dev/null 2>&1; then exit 0; fi
-          gh release create v0.5 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.5" --notes "iPhone · iOS 16+. Поиск Vision, недавние запросы, привязка контактов к альбомам и настройка главного экрана. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v0.6 >/dev/null 2>&1; then exit 0; fi
+          gh release create v0.6 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.6" --notes "iPhone · iOS 16+. Поиск по частям, Live Photo, перемотка, адаптивные карточки и локальная диагностика. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
