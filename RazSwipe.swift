@@ -1512,7 +1512,9 @@ enum CropMath {
     static func rect(_ size:CGSize,_ ratio:CGFloat,_ zoom:CGFloat,_ x:CGFloat,_ y:CGFloat) -> CGRect {
         let w = min(size.width,size.height*ratio)/max(1,zoom)
         let h = w/ratio
-        return CGRect(x:max(0,size.width-w)*min(1,max(0,x)),y:max(0,size.height-h)*min(1,max(0,y)),width:w,height:h)
+        let left:CGFloat = max(0,size.width-w) * min(1,max(0,x))
+        let top:CGFloat = max(0,size.height-h) * min(1,max(0,y))
+        return CGRect(x:left,y:top,width:w,height:h)
     }
 }
 struct PhotoCrop: View {
