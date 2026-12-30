@@ -6,7 +6,7 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>CFBundleDevelopmentRegion</key><string>ru</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
@@ -18,6 +18,6 @@
 <key>NSPhotoLibraryUsageDescription</key><string>Для просмотра фото и видео и применения выбранных изменений при выходе из просмотра.</string>
 
 <key>UIBackgroundModes</key><array><string>processing</string></array>
-<key>BGTaskSchedulerPermittedIdentifiers</key><array><string>com.ramslolx.razswipe.scan</string><string>com.ramslolx.razswipe.*</string></array>
+<key>BGTaskSchedulerPermittedIdentifiers</key><array><string>com.ramslolx.razswipe.scan</string><string>com.ramslolx.razswipe.faces</string><string>com.ramslolx.razswipe.*</string></array>
 <key>NSSupportsLiveActivities</key><true/>
 </dict></plist>
