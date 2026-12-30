@@ -3,6 +3,7 @@ import UserNotifications
 import Photos
 import Vision
 import CoreML
+import Accelerate
 import PhotosUI
 import SQLite3
 import Combine
@@ -701,7 +702,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-1.beta3-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-1.beta4-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -710,7 +711,7 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 1.beta3 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 1.beta4 iOS \(UIDevice.current.systemVersion)")
             write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
             write(GroupShelf.shared.summary)
@@ -908,12 +909,114 @@ struct NamedGroup: Codable, Identifiable {
     var dates = [String:Double]()
     var hidden = Set<String>()
     var signature = ""
+    var linked:[String]?
     var strict = false
     var threshold:Float { strict ? 0.63 : 0.52 }
     var selected:[String] {
-        scores.filter { $0.value >= threshold && !hidden.contains($0.key) }.sorted { $0.value > $1.value }.map(\.key)
+        let ranked = scores.filter { $0.value >= threshold && !hidden.contains($0.key) }.sorted { $0.value > $1.value }.map(\.key)
+        let priority = Set(ranked)
+        return ranked + (linked ?? []).filter { !hidden.contains($0) && !priority.contains($0) && !examples.contains($0) }
     }
 }
+
+final class FaceCache: @unchecked Sendable {
+    static let shared = FaceCache()
+    private var db:OpaquePointer?
+    private let lock = NSLock()
+    private let copy = unsafeBitCast(-1,to:sqlite3_destructor_type.self)
+    private init() {
+        var folder = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("LocalSFace",isDirectory:true)
+        do {
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.protectionKey:FileProtectionType.completeUntilFirstUserAuthentication])
+            var values = URLResourceValues(); values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+        } catch { failure("face directory",error); return }
+        guard sqlite3_open(folder.appendingPathComponent("embeddings1.sqlite").path,&db)==SQLITE_OK else { trace("ERROR face db open"); return }
+        sqlite3_exec(db,"PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS faces(id TEXT PRIMARY KEY,stamp REAL NOT NULL,vec BLOB NOT NULL);",nil,nil,nil)
+    }
+    func read(_ id:String,_ stamp:Double) -> [[Float]]? {
+        lock.lock(); defer { lock.unlock() }
+        var stmt:OpaquePointer?
+        guard let db, sqlite3_prepare_v2(db,"SELECT vec FROM faces WHERE id=? AND stamp=?",-1,&stmt,nil)==SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt,1,id,-1,copy); sqlite3_bind_double(stmt,2,stamp)
+        guard sqlite3_step(stmt)==SQLITE_ROW else { return nil }
+        let bytes = Int(sqlite3_column_bytes(stmt,0))
+        if bytes == 0 { return [] }
+        guard bytes%512 == 0,bytes <= 32*512,let ptr = sqlite3_column_blob(stmt,0) else { return nil }
+        var result = [[Float]]()
+        for i in 0..<(bytes/512) {
+            var f = [Float](repeating:0,count:128)
+            f.withUnsafeMutableBytes { $0.copyMemory(from:UnsafeRawBufferPointer(start:ptr.advanced(by:i*512),count:512)) }
+            result.append(f)
+        }
+        return result
+    }
+    func put(_ id:String,_ stamp:Double,_ faces:[[Float]]) {
+        lock.lock(); defer { lock.unlock() }
+        var stmt:OpaquePointer?
+        guard let db, sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO faces VALUES(?,?,?)",-1,&stmt,nil)==SQLITE_OK else { trace("ERROR face cache unavailable"); return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt,1,id,-1,copy); sqlite3_bind_double(stmt,2,stamp)
+        if faces.isEmpty { sqlite3_bind_zeroblob(stmt,3,0) }
+        else {
+            let floats = faces.flatMap { $0 }
+            _ = floats.withUnsafeBytes { sqlite3_bind_blob(stmt,3,$0.baseAddress,Int32($0.count),copy) }
+        }
+        if sqlite3_step(stmt) != SQLITE_DONE { trace("ERROR face cache write code=\(sqlite3_errcode(db))") }
+    }
+    func prune(_ live:Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        var stmt:OpaquePointer?
+        guard let db,sqlite3_prepare_v2(db,"SELECT id FROM faces",-1,&stmt,nil)==SQLITE_OK else { return }
+        var stale = [String]()
+        while sqlite3_step(stmt)==SQLITE_ROW {
+            let id = String(cString:sqlite3_column_text(stmt,0))
+            if !live.contains(id) { stale.append(id) }
+        }
+        sqlite3_finalize(stmt)
+        guard !stale.isEmpty,sqlite3_prepare_v2(db,"DELETE FROM faces WHERE id=?",-1,&stmt,nil)==SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        for id in stale { sqlite3_reset(stmt); sqlite3_bind_text(stmt,1,id,-1,copy); sqlite3_step(stmt) }
+    }
+}
+
+struct FaceClusters {
+    var centers = [[Float]]()
+    var ids = [[String]]()
+    mutating func add(_ id:String,_ faces:[[Float]]) {
+        for face in faces {
+            var top:Float = 0.56
+            var best:Int?
+            for i in centers.indices {
+                let score = vDSP.dot(face,centers[i])
+                if score > top { top = score; best = i }
+            }
+            if let best {
+                if ids[best].last != id { ids[best].append(id) }
+            } else if faces.count == 1 && centers.count < 1500 {
+                centers.append(face); ids.append([id])
+            }
+        }
+    }
+    func results(_ known:Set<String>) -> [[String]] {
+        ids.filter { $0.count >= 2 && !known.contains($0[0]) }.sorted { $0.count > $1.count }
+    }
+}
+struct FaceWork: @unchecked Sendable {
+    let pos:Int
+    let asset:PHAsset
+    let vectors:[[Float]]?
+    let cached:Bool
+    static func run(_ index:Int,_ a:PHAsset,_ bg:Bool) -> FaceWork {
+        let id = a.localIdentifier, stamp = a.modificationDate?.timeIntervalSince1970 ?? 0
+        if let v = FaceCache.shared.read(id,stamp) { return FaceWork(pos:index,asset:a,vectors:v,cached:true) }
+        let v = autoreleasepool { LocalFaces.features(a,bg) }
+        if let v { FaceCache.shared.put(id,stamp,v) }
+        return FaceWork(pos:index,asset:a,vectors:v,cached:false)
+    }
+}
+
 enum LocalFaces {
     static func features(_ asset:PHAsset,_ bg:Bool) -> [[Float]]? {
         guard let detector = Bundle.main.path(forResource:"detect",ofType:"onnx"),
@@ -960,7 +1063,7 @@ enum LocalFaces {
     private var report = ""
     var summary:String {
         let group = groups.first { $0.id == lastID }
-        let hits = group?.selected.count ?? 0
+        let hits = group?.selected.count ?? clusters.count
         return "SFace \(report) run=\(runID) active=\(active != nil) checked=\(progress)/\(total) matches=\(hits) background=\(granted) elapsed=\(Int(Date().timeIntervalSince(started)))s"
     }
     @Published var message = ""
@@ -977,8 +1080,90 @@ enum LocalFaces {
         get { UserDefaults.standard.string(forKey:"pendingFace3").flatMap { UUID(uuidString:$0) } }
         set { UserDefaults.standard.set(newValue?.uuidString,forKey:"pendingFace3") }
     }
+
+    static let indexID = UUID(uuidString:"72617A53-7769-7065-0000-000000000004")!
+    @Published var clusters = [[String]]()
+    private let clusterFile = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("clusters4.plist")
+    private let nightKey = "com.ramslolx.razswipe.night"
+    private var night:BGProcessingTask?
+    private var nightRegistered = false
+    
+    func setupNight() {
+        if let d = try? Data(contentsOf:clusterFile), let c = try? PropertyListDecoder().decode([[String]].self,from:d) { clusters = c }
+        nightRegistered = BGTaskScheduler.shared.register(forTaskWithIdentifier:nightKey,using:.main) { task in
+            Task { @MainActor in
+                guard let job = task as? BGProcessingTask else { task.setTaskCompleted(success:false); return }
+                self.scheduleNight()
+                let auth = PHPhotoLibrary.authorizationStatus(for:.readWrite)
+                guard self.active == nil, self.nightly, auth == .authorized || auth == .limited else { job.setTaskCompleted(success:true); return }
+                self.night = job
+                job.expirationHandler = { Task { @MainActor in
+                    guard self.night === job else { return }
+                    if self.active != nil { self.pauseForSystem() } else { self.endNight(false) }
+                } }
+                let assets = await Task.detached(priority:.utility) {
+                    let all = PHAsset.fetchAssets(with:.image,options:nil)
+                    var result = [PHAsset]()
+                    all.enumerateObjects { a,_,_ in result.append(a) }
+                    return result
+                }.value
+                guard self.night === job else { return }
+                guard !assets.isEmpty,self.active == nil else { self.endNight(true); return }
+                let id = self.pausedID ?? Self.indexID
+                let valid = self.groups.contains { $0.id == id && !$0.examples.isEmpty }
+                self.start(valid ? id : Self.indexID,assets)
+            }
+        }
+        scheduleNight()
+    }
+    var nightly:Bool { UserDefaults.standard.bool(forKey:"nightFaces4") }
+    func scheduleNight() {
+        guard nightRegistered else { return }
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:nightKey)
+        guard nightly else { return }
+        let req = BGProcessingTaskRequest(identifier:nightKey)
+        req.requiresExternalPower = true
+        req.requiresNetworkConnectivity = false
+        let now = Date()
+        req.earliestBeginDate = Calendar.current.nextDate(after:now,matching:DateComponents(hour:1,minute:0),matchingPolicy:.nextTime)
+        do { try BGTaskScheduler.shared.submit(req); trace("SFace night scheduled") }
+        catch { failure("night schedule",error) }
+    }
+    func endNight(_ ok:Bool) {
+        night?.expirationHandler = nil
+        night?.setTaskCompleted(success:ok)
+        night = nil
+    }
+    func replaceClusters(_ key:UUID,_ result:[[String]]) {
+        guard key == token else { return }
+        trace("SFace clusters=\(result.count)")
+        clusters = result
+        do {
+            try PropertyListEncoder().encode(result).write(to:clusterFile,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        } catch { failure("face clusters save",error) }
+    }
+    func completedScan(_ key:UUID,_ skipped:Int,_ summary:String) {
+        guard key == token else { return }
+        let shouldRetry = skipped > 0 && UIApplication.shared.applicationState != .active
+        let id = active
+        finish(key,summary)
+        if shouldRetry {
+            pausedID = id
+            message = "Часть снимков недоступна. Продолжу после разблокировки."
+            return
+        }
+        let notice = UNMutableNotificationContent()
+        notice.title = "RazSwipe"
+        notice.body = skipped == 0 ? "Поиск лиц завершён. Откройте «Люди и животные»." : "Обработка завершена. Пропущено снимков: \(skipped)."
+        notice.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:"faces4",content:notice,trigger:nil)) { error in
+            if let error { failure("face notification",error) }
+        }
+    }
+
     private let file = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("groupsB3.plist")
     private init() {
+        setupNight()
         if FileManager.default.fileExists(atPath:file.path) {
             do { groups = try PropertyListDecoder().decode([NamedGroup].self,from:Data(contentsOf:file)) }
             catch { warning = "Не удалось открыть подборки"; failure("groups read",error) }
@@ -1018,6 +1203,7 @@ enum LocalFaces {
         if system == nil && registered { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:identifier) }
         system?.expirationHandler = nil
         system?.setTaskCompleted(success:true)
+        endNight(true)
         system = nil; granted = false
         active = nil; message = text
         save()
@@ -1033,9 +1219,11 @@ enum LocalFaces {
         }
     }
     func start(_ id:UUID,_ assets:[PHAsset]) {
-        guard active == nil, let group = groups.first(where:{$0.id == id}), !group.pet, !group.examples.isEmpty else { return }
+        let indexing = id == Self.indexID
+        let stub = NamedGroup(id:Self.indexID,name:"Неназванные люди",pet:false)
+        guard active == nil, let group = indexing ? stub : groups.first(where:{$0.id == id}), !group.pet, indexing || !group.examples.isEmpty else { return }
         pausedID = id
-        active = id; report = ""; lastID = id; started = Date(); runID = String(UUID().uuidString.prefix(8)); message = "Проверяю образцы…"
+        active = id; report = ""; lastID = id; started = Date(); runID = String(UUID().uuidString.prefix(8)); message = indexing ? "Собираю группы…" : "Проверяю образцы…"
         let key = UUID(); token = key
         let examples = Set(group.examples)
         let samples = assets.filter { examples.contains($0.localIdentifier) }
@@ -1047,73 +1235,114 @@ enum LocalFaces {
         }
         let candidates = first + other
         total = candidates.count; progress = 0
-        if #available(iOS 26.0,*), registered {
+        if #available(iOS 26.0,*), registered, night == nil, UIApplication.shared.applicationState == .active {
             let req = BGContinuedProcessingTaskRequest(identifier:identifier,title:"RazSwipe",subtitle:"Поиск по лицу")
             req.strategy = .queue
             do { try BGTaskScheduler.shared.submit(req) } catch { failure("SFace background",error) }
         }
-        trace("SFace start samples=\(samples.count) total=\(total) priority=\(first.count)")
+        trace("SFace start samples=\(samples.count) total=\(total) priority=\(first.count) night=\(night != nil)")
+        let completeAccess = PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized
         worker = Task.detached(priority:.utility) {
+            if completeAccess && !assets.isEmpty { FaceCache.shared.prune(Set(assets.map(\.localIdentifier))) }
             var refs = [[Float]](), signature = ""
+            let background = await MainActor.run { UIApplication.shared.applicationState != .active }
             for a in samples {
                 guard !Task.isCancelled else { return }
-                let vectors = autoreleasepool(invoking:{ LocalFaces.features(a,false) })
+                let vectors = FaceWork.run(0,a,background).vectors
                 if let vectors, vectors.count == 1 {
                     refs.append(vectors[0])
                     signature += a.localIdentifier + String(a.modificationDate?.timeIntervalSince1970 ?? 0)
                 } else { trace("WARN SFace sample rejected faces=\(vectors?.count ?? -1)") }
             }
             trace("SFace samples requested=\(group.examples.count) available=\(samples.count) valid=\(refs.count) threshold=\(group.threshold)")
-            guard !refs.isEmpty else {
-                await self.finish(key,"Нужен снимок с одним хорошо видимым лицом"); return
+            guard indexing || !refs.isEmpty else {
+                if background { await self.suspendIfCurrent(key); await self.resume(assets) }
+                else { await self.finish(key,"Нужен снимок с одним хорошо видимым лицом") }
+                return
             }
-            let reset = signature != group.signature
-            await self.prepare(key,signature,refs.count,group.examples.count)
+            if !indexing { await self.prepare(key,signature,refs.count,group.examples.count) }
             var batch = [String:(Float,Double)]()
-            var skipped = 0, cached = 0, empty = 0, multiple = 0, detected = 0
+            var skipped = 0, cached = 0, empty = 0, multiple = 0, detected = 0, done = 0
             var last = Date()
-            var bg = await MainActor.run { UIApplication.shared.applicationState != .active }
-            for (i,a) in candidates.enumerated() {
-                if Task.isCancelled { return }
-                let identity = a.localIdentifier
-                let stamp = a.modificationDate?.timeIntervalSince1970 ?? 0
-                if !reset && group.dates[identity] == stamp { cached += 1; continue }
-                if let faces = autoreleasepool(invoking:{ LocalFaces.features(a,bg) }) {
-                    if faces.isEmpty { empty += 1 }
-                    if faces.count > 1 { multiple += 1 }
-                    detected += faces.count
-                    batch[identity] = (LocalFaces.similarity(faces,refs),stamp)
-                } else { skipped += 1 }
-                if Date().timeIntervalSince(last) > 1.5 || batch.count >= 128 {
-                    await self.publish(key,batch,i+1,"cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped)")
-                    batch = [:]; last = Date()
-                    bg = await MainActor.run { UIApplication.shared.applicationState != .active }
+            var bg = background
+            var clusters = FaceClusters()
+            var delayed = [PHAsset]()
+            var pending = candidates
+            for pass in 0...1 {
+                if pass == 1 {
+                    guard !delayed.isEmpty else { break }
+                    let ready = await MainActor.run { UIApplication.shared.isProtectedDataAvailable && UIApplication.shared.applicationState == .active }
+                    if !ready { break }
+                    pending = delayed; delayed = []; bg = false
                 }
+                let source = pending
+                await withTaskGroup(of:FaceWork.self) { jobs in
+                    var cursor = 0, live = 0
+                    while cursor < source.count || live > 0 {
+                        if Task.isCancelled { jobs.cancelAll(); return }
+                        let thermal = ProcessInfo.processInfo.thermalState
+                        let hot = thermal == .serious || thermal == .critical
+                        let capacity = hot || ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 2
+                        while cursor < source.count && live < capacity {
+                            let n = cursor, a = source[n], backgroundMode = bg
+                            jobs.addTask { FaceWork.run(n,a,backgroundMode) }
+                            cursor += 1; live += 1
+                        }
+                        guard let item = await jobs.next() else { break }
+                        live -= 1
+                        let a = item.asset, identity = a.localIdentifier
+                        if item.cached { cached += 1 }
+                        if let faces = item.vectors {
+                            if faces.isEmpty { empty += 1 }
+                            if faces.count > 1 { multiple += 1 }
+                            detected += faces.count
+                            clusters.add(identity,faces)
+                            if !indexing { batch[identity] = (LocalFaces.similarity(faces,refs),a.modificationDate?.timeIntervalSince1970 ?? 0) }
+                            done += 1
+                        } else if bg && pass == 0 { delayed.append(a) }
+                        else { skipped += 1; done += 1 }
+                        if !item.cached && hot { try? await Task.sleep(nanoseconds:thermal == .critical ? 800_000_000 : 100_000_000) }
+                        if Date().timeIntervalSince(last) > 1.5 || batch.count >= 2048 {
+                            await self.publish(key,batch,done,"cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped) deferred=\(delayed.count)")
+                            batch = [:]; last = Date()
+                            bg = await MainActor.run { UIApplication.shared.applicationState != .active }
+                        }
+                    }
+                }
+                if Task.isCancelled { return }
             }
-            await self.publish(key,batch,candidates.count,"cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped)")
-            trace("SFace results total=\(candidates.count) cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped)")
-            await self.finish(key,"Поиск завершён · образцов \(refs.count) из \(group.examples.count) · пропущено \(skipped)")
+            let stats = "cached=\(cached) noFace=\(empty) groupPhotos=\(multiple) faces=\(detected) errors=\(skipped) deferred=\(delayed.count)"
+            await self.publish(key,batch,done,stats)
+            await self.replaceClusters(key,clusters.results([]))
+            trace("SFace results total=\(candidates.count) \(stats)")
+            if !delayed.isEmpty { await self.suspendIfCurrent(key); await self.resume(assets); return }
+            await self.completedScan(key,skipped,"Завершено · из базы \(cached) · пропущено \(skipped)")
         }
+    }
+    func suspendIfCurrent(_ key:UUID) {
+        if key == token { pauseForSystem() }
     }
     func prepare(_ key:UUID,_ signature:String,_ n:Int,_ count:Int) {
         guard token == key,let i = groups.firstIndex(where:{$0.id == active}) else { return }
-        if groups[i].signature != signature { groups[i].scores = [:]; groups[i].dates = [:]; groups[i].signature = signature }
+        if groups[i].signature != signature { groups[i].scores = [:]; groups[i].signature = signature }
+        groups[i].dates = [:]
         message = "Подходят образцы \(n) из \(count)"
     }
     private var checkpoint = Date()
     func publish(_ key:UUID,_ data:[String:(Float,Double)],_ count:Int,_ stats:String) {
-        guard token == key,let i = groups.firstIndex(where:{$0.id == active}) else { return }
+        guard token == key else { return }
         report = stats
+        if let i = groups.firstIndex(where:{$0.id == active}) {
         var g = groups[i]
         for (id,pair) in data {
-            g.dates[id] = pair.1
             g.scores[id] = pair.0 >= 0.52 ? pair.0 : nil
         }
         groups[i] = g
+        }
         progress = count
         if #available(iOS 26.0,*),let job = system as? BGContinuedProcessingTask {
             job.progress.completedUnitCount = Int64(count)
-            job.updateTitle("RazSwipe",subtitle:"Поиск по лицу · \(count)/\(total)")
+            job.updateTitle("RazSwipe",subtitle:"Лица · \(count * 100 / max(1,total))% · \(count)/\(total)")
         }
         if Date().timeIntervalSince(checkpoint)>20 {
             save(); checkpoint = Date(); trace(summary + " thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
@@ -1127,6 +1356,18 @@ enum LocalFaces {
     }
 }
 
+
+struct FaceMeter:View {
+    let fraction:Double
+    var body: some View {
+        ZStack {
+            Circle().fill(.ultraThinMaterial)
+            Circle().stroke(Color.red.opacity(0.18),lineWidth:5)
+            Circle().trim(from:0,to:min(1,max(0,fraction))).stroke(Color.red,style:StrokeStyle(lineWidth:5,lineCap:.round)).rotationEffect(.degrees(-90))
+            Text("\(Int(fraction*100))%").font(.subheadline.bold()).monospacedDigit().foregroundStyle(.red)
+        }.frame(width:64,height:64).animation(.easeOut(duration:0.35),value:fraction)
+    }
+}
 struct GroupTiles: View {
     @ObservedObject var shelf = GroupShelf.shared
     let photos:[PHAsset]
@@ -1134,51 +1375,170 @@ struct GroupTiles: View {
     let feed:Feed
     let reload:()->Void
     @State private var selected:NamedGroup?
+    @State private var preview:Deck?
     @State private var create = false
     @State private var name = ""
+    @State private var expanded = false
+    @State private var marked = Set<String>()
+    @State private var naming = false
+    @State private var deleting = false
+    @State private var byID = [String:PHAsset]()
+    @AppStorage("nightFaces4") private var nightly = false
+    @State private var ignored = Set(UserDefaults.standard.stringArray(forKey:"ignored4") ?? [])
+    let columns = [GridItem(.flexible()),GridItem(.flexible())]
+    var ratio:Double { min(0.99,Double(shelf.progress)/Double(max(1,shelf.total))) }
+    var unnamed:[[String]] {
+        if !expanded && marked.isEmpty { return [] }
+        var known = ignored
+        for g in shelf.groups where !g.pet { known.formUnion(g.examples); known.formUnion(g.selected) }
+        return shelf.clusters.filter { ids in
+            guard let seed = ids.first,byID[seed] != nil else { return false }
+            return !known.contains(seed)
+        }
+    }
     func add(_ pet:Bool) {
         let n = name.trimmingCharacters(in:.whitespacesAndNewlines)
         let group = NamedGroup(name:n.isEmpty ? (pet ? "Питомец" : "Человек") : n,pet:pet)
         shelf.groups.append(group); shelf.save(); selected = group
     }
-    var body: some View {
+    func toggle(_ key:String) {
+        if !marked.insert(key).inserted { marked.remove(key) }
+    }
+    func process(_ remove:Bool) {
+        let gs = shelf.groups.filter { !$0.pet && marked.contains($0.id.uuidString) }
+        let us = shelf.clusters.filter { marked.contains($0.first ?? "") }
+        if let id = shelf.active,gs.contains(where:{$0.id == id}) { shelf.stop() }
+        var merged = NamedGroup(name:name.trimmingCharacters(in:.whitespacesAndNewlines),pet:false)
+        if merged.name.isEmpty { merged.name = gs.first?.name ?? "Человек" }
+        var examples = [String]()
+        var linked = Set<String>()
+        for g in gs {
+            examples += g.examples
+            linked.formUnion(g.linked ?? [])
+            merged.scores.merge(g.scores,uniquingKeysWith:max)
+            merged.hidden.formUnion(g.hidden)
+            if remove { ignored.formUnion(g.examples) }
+        }
+        for u in us {
+            guard let seed = u.first else { continue }
+            examples.append(seed)
+            linked.formUnion(u.dropFirst())
+            if remove { ignored.formUnion(u) }
+        }
+        var keys = Set<String>()
+        merged.examples = examples.filter { keys.insert($0).inserted }
+        merged.linked = Array(linked.subtracting(keys))
+        for id in keys { merged.scores[id] = nil }
+        shelf.groups.removeAll { !$0.pet && marked.contains($0.id.uuidString) }
+        if !remove { shelf.groups.append(merged) }
+        UserDefaults.standard.set(Array(ignored),forKey:"ignored4")
+        trace("face groups delete=\(remove) count=\(marked.count)")
+        shelf.save(); marked = []
+    }
+    func tile(_ key:String,_ title:String,_ cover:String?,_ running:Bool,_ pet:Bool,_ open:@escaping ()->Void) -> some View {
+        Color.indigo.opacity(0.16).aspectRatio(1,contentMode:.fit)
+            .overlay {
+                if let cover,let a = byID[cover] { Cover(photo:a).id(cover) }
+                else { Image(systemName:pet ? "pawprint" : "person").font(.largeTitle) }
+            }
+            .overlay(alignment:.bottomLeading) {
+                Text(title).lineLimit(1).bold().padding(10).frame(maxWidth:.infinity,alignment:.leading).background(.ultraThinMaterial)
+            }.overlay { if running { FaceMeter(fraction:ratio) } }
+            .overlay(alignment:.topTrailing) {
+                if !marked.isEmpty && !pet {
+                    Image(systemName:marked.contains(key) ? "checkmark.circle.fill" : "circle")
+                        .font(.title2).foregroundStyle(.white,.blue).padding(6).background(.black.opacity(0.35),in:Circle()).padding(6)
+                }
+            }.clipShape(RoundedRectangle(cornerRadius:20)).contentShape(Rectangle())
+            .gesture(LongPressGesture(minimumDuration:0.45).exclusively(before:TapGesture()).onEnded { v in
+                switch v {
+                case .first: if !pet { toggle(key) }
+                case .second: if marked.isEmpty { open() } else if !pet { toggle(key) }
+                }
+            }).accessibilityAddTraits(.isButton).accessibilityAction { open() }
+    }
+    var selection:some View {
+        HStack {
+            Button("Отмена") { marked = [] }
+            Spacer()
+            Button(marked.count == 1 ? "Назвать" : "Объединить (\(marked.count))") {
+                name = shelf.groups.first(where:{marked.contains($0.id.uuidString)})?.name ?? ""
+                naming = true
+            }.bold()
+            Spacer()
+            Button(role:.destructive) { deleting = true } label: { Image(systemName:"trash").frame(width:40,height:44) }
+        }.padding(.horizontal,6).background(.regularMaterial,in:RoundedRectangle(cornerRadius:15))
+    }
+    var discovery: some View {
+        VStack {
+            if !marked.isEmpty { selection }
+            Button { withAnimation { expanded.toggle() } } label: {
+                HStack {
+                    Label("Неназванные люди",systemImage:"person.2").bold()
+                    Spacer()
+                    if shelf.active == GroupShelf.indexID { FaceMeter(fraction:ratio) }
+                    Image(systemName:expanded ? "chevron.up" : "chevron.down")
+                }.frame(minHeight:48)
+            }.buttonStyle(.plain)
+            if expanded {
+                Text("Группы похожих лиц хранятся на iPhone. Удерживайте плитку, чтобы назвать, объединить или удалить.").font(.caption).foregroundStyle(.secondary)
+                if shelf.active == nil {
+                    Button("Найти людей") { shelf.start(GroupShelf.indexID,photos) }.buttonStyle(.borderedProminent).disabled(photos.isEmpty)
+                } else {
+                    Button("Пауза · \(shelf.progress)/\(shelf.total)") { shelf.stop() }
+                }
+                Toggle("Ночью на зарядке",isOn:$nightly).font(.subheadline).onChange(of:nightly) { _ in shelf.scheduleNight() }
+                if shelf.lastID == GroupShelf.indexID { Text(shelf.message).font(.caption) }
+                let sets = unnamed
+                LazyVGrid(columns:columns,spacing:12) {
+                    ForEach(sets,id:\.first) { ids in
+                        if let first = ids.first {
+                            tile(first,"Снимков · \(ids.count)",first,false,false) {
+                                preview = Deck(title:"Без имени",photos:ids.compactMap { byID[$0] },key:"anonymous")
+                            }
+                        }
+                    }
+                }
+                if !marked.isEmpty && sets.count > 4 { selection }
+            }
+        }
+    }
+    var body:some View {
         VStack {
             if !shelf.warning.isEmpty { Text(shelf.warning).foregroundStyle(.red) }
-            LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+            LazyVGrid(columns:columns,spacing:12) {
                 ForEach(shelf.groups) { group in
-                    Button { selected = group } label: {
-                        Color.indigo.opacity(0.16).aspectRatio(1,contentMode:.fit)
-                            .overlay {
-                                if let cover = group.examples.first, let a = photos.first(where:{$0.localIdentifier == cover}) {
-                                    Cover(photo:a).id(cover)
-                                } else { Image(systemName:group.pet ? "pawprint" : "person").font(.largeTitle) }
-                            }
-                            .overlay(alignment:.bottomLeading) {
-                                HStack {
-                                    Text(group.name).lineLimit(1).bold()
-                                    Spacer()
-                                    if shelf.active == group.id { ProgressView() }
-                                }.padding(10).background(.ultraThinMaterial)
-                            }.clipShape(RoundedRectangle(cornerRadius:20))
-                    }.buttonStyle(.plain)
+                    tile(group.id.uuidString,group.name,group.examples.first,shelf.active == group.id,group.pet) { selected = group }
                 }
                 Button { name = ""; create = true } label: {
                     RoundedRectangle(cornerRadius:20).fill(Color.indigo.opacity(0.13)).aspectRatio(1,contentMode:.fit)
                         .overlay { VStack { Image(systemName:"plus").font(.largeTitle); Text("Альбом") } }
-                }.disabled(!shelf.warning.isEmpty && shelf.groups.isEmpty)
+                }.disabled(!marked.isEmpty || (!shelf.warning.isEmpty && shelf.groups.isEmpty))
             }
+            discovery
         }
+        .onAppear { byID = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a}) }
+        .onChange(of:index.allMedia.id) { _ in byID = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a}) }
         .alert("Новый альбом RazSwipe",isPresented:$create) {
             TextField("Имя",text:$name)
             Button("Человек · поиск по лицу") { add(false) }
             Button("Питомец · вручную") { add(true) }
             Button("Отмена",role:.cancel) {}
         }
-        .sheet(item:$selected,onDismiss:reload) { group in
-            GroupDetail(id:group.id,photos:photos,index:index,feed:feed)
+        .alert("Имя человека",isPresented:$naming) {
+            TextField("Имя",text:$name)
+            Button("Сохранить") { process(false) }
+            Button("Отмена",role:.cancel) {}
         }
+        .alert("Удалить выбранные подборки? Снимки останутся в «Фото».",isPresented:$deleting) {
+            Button("Удалить подборки",role:.destructive) { process(true) }
+            Button("Отмена",role:.cancel) {}
+        }
+        .sheet(item:$selected,onDismiss:reload) { group in GroupDetail(id:group.id,photos:photos,index:index,feed:feed) }
+        .fullScreenCover(item:$preview,onDismiss:reload) { Review(deck:$0,index:index,feed:feed) }
     }
 }
+
 struct GroupDetail: View {
     let id:UUID
     let photos:[PHAsset]
@@ -1467,7 +1827,7 @@ struct Home: View {
                 else if scan.resume && !scan.running { scan.start(photos) }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in scan.checkpoint(); GroupShelf.shared.pauseForSystem() }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in scan.checkpoint(); trace("SFace locked; continue available photos"); GroupShelf.shared.save() }
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
             if phase == .active { GroupShelf.shared.resume(photos) }
             trace("protected data restored resume=\(scan.resume)")
@@ -1530,7 +1890,7 @@ struct Home: View {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"1.beta3")
+                    LabeledContent("Версия",value:"1.beta4")
                 }
             }.navigationTitle("Настройки")
         }
@@ -2113,17 +2473,19 @@ struct SwipeTutorial: View {
     @State private var page = 0
     @State private var drag = CGSize.zero
     @State private var hint = ""
+    @State private var percent = 0.0
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
     private let actions:[Pick] = [.keep,.star,.album,.trash]
     private let prompts = ["Вправо · Оставить","Вверх · В избранное","Вниз · В альбом","Влево · В корзину"]
     private let symbols = ["arrow.right","arrow.up","arrow.down","arrow.left"]
     func move(_ step:Int) {
         hint = ""
-        withAnimation(.easeOut(duration:0.2)) { page = min(4,max(0,step)); drag = .zero }
+        withAnimation(.easeOut(duration:0.2)) { page = min(5,max(0,step)); drag = .zero }
         trace("tutorial step=\(page)")
     }
     var body: some View {
         VStack(spacing:18) {
-            ProgressView(value:Double(page),total:4)
+            ProgressView(value:Double(page),total:5)
             Spacer()
             if page < 4 {
                 Text(prompts[page]).font(.title2.bold())
@@ -2141,6 +2503,28 @@ struct SwipeTutorial: View {
                     } else { withAnimation { drag = .zero }; hint = "Проведите по стрелке" }
                 })
                 Text(hint.isEmpty ? "Смахните карточку. Это пример." : hint).foregroundStyle(.secondary)
+            } else if page == 4 {
+                Text("Неназванные люди").font(.title2.bold())
+                HStack(spacing:16) {
+                    Image(systemName:"person.crop.square").font(.system(size:65))
+                    Image(systemName:"arrow.right")
+                    FaceMeter(fraction:percent)
+                }
+                Text("Нажмите «Найти людей». Удерживайте плитку, чтобы назвать человека или объединить несколько групп.").multilineTextAlignment(.center)
+                HStack {
+                    ForEach(0..<3,id:\.self) { i in
+                        Image(systemName:"person.crop.circle.fill").font(.largeTitle).foregroundStyle(.indigo)
+                            .offset(x:percent > 0.9 ? CGFloat(1-i)*26 : 0)
+                    }
+                }.animation(reduceMotion ? nil : .spring(),value:percent > 0.9)
+                .task {
+                    percent = 0
+                    if reduceMotion { percent = 1; return }
+                    for step in 1...20 {
+                        do { try await Task.sleep(nanoseconds:110_000_000) } catch { return }
+                        percent = Double(step)/20
+                    }
+                }
             } else {
                 Image(systemName:"checkmark.circle.fill").font(.system(size:74)).foregroundStyle(.green)
                 Text("Готово").font(.title.bold())
@@ -2150,7 +2534,7 @@ struct SwipeTutorial: View {
             HStack {
                 Button("Назад") { move(page-1) }.disabled(page == 0)
                 Spacer()
-                Button(page == 4 ? "Завершить" : "Далее") { if page == 4 { dismiss() } else { move(page+1) } }.buttonStyle(.borderedProminent)
+                Button(page == 5 ? "Завершить" : "Далее") { if page == 5 { dismiss() } else { move(page+1) } }.buttonStyle(.borderedProminent)
             }
         }.padding().navigationTitle("Инструкция").navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Закрыть") { dismiss() } } }
