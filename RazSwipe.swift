@@ -702,7 +702,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-1.beta4-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-1.beta5-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -711,7 +711,7 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 1.beta4 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 1.beta5 iOS \(UIDevice.current.systemVersion)")
             write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
             write(GroupShelf.shared.summary)
@@ -844,7 +844,7 @@ struct PressStyle: ButtonStyle {
 }
 struct LibraryIndex {
     var history = History([])
-    var allMedia = Deck(title: "Случайно", photos: [])
+    var allMedia = Deck(title: "Вся медиатека", photos: [])
     var types = [String: Kind]()
     var categories = [Deck]()
     var albums = [PHAssetCollection]()
@@ -853,7 +853,7 @@ struct LibraryIndex {
     init() {}
     init(_ photos: [PHAsset], options: PHFetchOptions) {
         history = History(photos)
-        allMedia = history.make("all", "Случайно", photos)
+        allMedia = history.make("all", "Вся медиатека", photos)
         let available = Set(photos.map(\.localIdentifier))
         var animated = Set<String>()
         let gifs = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumAnimated, options: nil)
@@ -896,6 +896,8 @@ struct LibraryIndex {
 }
 
 final class Feed: ObservableObject {
+    var historyChanged = false
+    var libraryEdited = false
     let stream = PassthroughSubject<Deck,Never>()
     func send(_ value: Deck) { stream.send(value) }
 }
@@ -1059,12 +1061,13 @@ enum LocalFaces {
     @Published var active:UUID?
     @Published var lastID:UUID?
     private var started = Date()
+    private var finishedAt = Date()
     private var runID = ""
     private var report = ""
     var summary:String {
         let group = groups.first { $0.id == lastID }
         let hits = group?.selected.count ?? clusters.count
-        return "SFace \(report) run=\(runID) active=\(active != nil) checked=\(progress)/\(total) matches=\(hits) background=\(granted) elapsed=\(Int(Date().timeIntervalSince(started)))s"
+        return "SFace \(report) run=\(runID) active=\(active != nil) checked=\(progress)/\(total) matches=\(hits) background=\(granted) elapsed=\(Int((active == nil ? finishedAt : Date()).timeIntervalSince(started)))s"
     }
     @Published var message = ""
     @Published var warning = ""
@@ -1197,6 +1200,7 @@ enum LocalFaces {
     }
     func stop(_ text:String = "Поиск на паузе") {
         pausedID = nil
+        finishedAt = Date()
         trace(summary + " stop=" + text)
         token = UUID()
         worker?.cancel(); worker = nil
@@ -1368,6 +1372,189 @@ struct FaceMeter:View {
         }.frame(width:64,height:64).animation(.easeOut(duration:0.35),value:fraction)
     }
 }
+
+enum TogetherMatcher {
+    // Each selected identity must map to a distinct face in this frame.
+    static func accepts(_ edges:[[Int]],_ count:Int) -> Bool {
+        guard edges.count > 1, edges.count <= count, !edges.contains(where:{$0.isEmpty}) else { return false }
+        var owner = Array(repeating:-1,count:count)
+        func assign(_ person:Int,_ visited:inout Set<Int>) -> Bool {
+            for face in edges[person] where visited.insert(face).inserted {
+                let prior = owner[face]
+                if prior == -1 || assign(prior,&visited) {
+                    owner[face] = person
+                    return true
+                }
+            }
+            return false
+        }
+        for i in edges.indices {
+            var visited = Set<Int>()
+            if !assign(i,&visited) { return false }
+        }
+        return true
+    }
+}
+enum PeopleAction { case name, delete, together }
+final class PeopleSelection:ObservableObject {
+    @Published var marked = Set<String>()
+    @Published var busy = false
+    var task:Task<Void,Never>?
+    let actions = PassthroughSubject<PeopleAction,Never>()
+    func clear() {
+        task?.cancel(); task = nil; busy = false
+        withAnimation(.easeOut(duration:0.18)) { marked = [] }
+    }
+}
+struct PeopleBar:View {
+    @ObservedObject var state:PeopleSelection
+    var body:some View {
+        if !state.marked.isEmpty {
+            HStack(spacing:4) {
+                Button { state.clear() } label: {
+                    Image(systemName:"xmark.circle.fill").font(.title2).frame(width:44,height:48)
+                }.accessibilityLabel("Отмена")
+                if state.busy {
+                    Spacer()
+                    ProgressView("Ищу общие снимки…").font(.footnote)
+                    Spacer()
+                } else {
+                    Button { state.actions.send(.name) } label: {
+                        Text(state.marked.count == 1 ? "Переименовать" : "Объединить (\(state.marked.count))")
+                            .font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.75).frame(maxWidth:.infinity,minHeight:44)
+                    }
+                    if state.marked.count > 1 {
+                        Button { state.actions.send(.together) } label: {
+                            Label("Вместе",systemImage:"person.2").font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
+                                .frame(minHeight:44)
+                        }.padding(.horizontal,4)
+                    }
+                    Button(role:.destructive) { state.actions.send(.delete) } label: {
+                        Image(systemName:"trash").frame(width:44,height:48)
+                    }.accessibilityLabel("Удалить подборки")
+                }
+            }.padding(.horizontal,6).background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:18))
+            .shadow(color:.black.opacity(0.12),radius:8,y:2).padding(.horizontal,12).padding(.vertical,4)
+            .transition(.move(edge:.bottom).combined(with:.opacity))
+        }
+    }
+}
+
+struct FaceQuery {
+    let ids:[String]
+    let hidden:Set<String>
+    let threshold:Float
+    static func common(_ groups:[Self],_ photos:[PHAsset],_ lookup:[String:PHAsset]) -> ([PHAsset],Int,String) {
+        let cache = FaceCache.shared
+        var refs = [[[Float]]]()
+        for group in groups {
+            var samples = [[Float]]()
+            for id in group.ids {
+                if Task.isCancelled { return ([],0,"") }
+                guard let asset = lookup[id] else { continue }
+                if let vectors = FaceWork.run(0,asset,false).vectors, vectors.count == 1 { samples.append(vectors[0]) }
+            }
+            guard !samples.isEmpty else { return ([],0,"В одной из подборок нет доступного образца с одним лицом.") }
+            refs.append(samples)
+        }
+        var result = [PHAsset](), skipped = 0
+        for a in photos where a.mediaType == .image {
+            if Task.isCancelled { return ([],skipped,"") }
+            let id = a.localIdentifier
+            guard let vectors = cache.read(id,a.modificationDate?.timeIntervalSince1970 ?? 0) else { skipped += 1; continue }
+            if vectors.count < groups.count || groups.contains(where:{$0.hidden.contains(id)}) { continue }
+            var edges = [[Int]]()
+            for (p,g) in groups.enumerated() {
+                let valid = vectors.indices.filter { j in
+                    refs[p].contains { sample in vDSP.dot(sample,vectors[j]) >= g.threshold }
+                }
+                if valid.isEmpty { break }
+                edges.append(valid)
+            }
+            if edges.count == groups.count && TogetherMatcher.accepts(edges,vectors.count) { result.append(a) }
+        }
+        return (result,skipped,"")
+    }
+}
+
+
+final class HomeScrollMarker:UIView {
+    weak var scroll:UIScrollView?
+    var position:NSKeyValueObservation?
+    var sizeChange:NSKeyValueObservation?
+    var pending:CGFloat?
+    static let key = "homeY5"
+    func restore() {
+        guard let view = scroll,let value = pending,view.bounds.height > 0 else { return }
+        guard !view.isTracking && !view.isDragging && !view.isDecelerating else { pending = nil; return }
+        let limit = max(0,view.contentSize.height + view.adjustedContentInset.bottom + view.adjustedContentInset.top - view.bounds.height)
+        let y = min(value,limit)-view.adjustedContentInset.top
+        if abs(view.contentOffset.y-y) > 1 { view.setContentOffset(CGPoint(x:0,y:y),animated:false) }
+        if limit+1 >= value { pending = nil }
+    }
+    func connect() {
+        guard window != nil else { return }
+        var ancestor = superview
+        while let parent = ancestor, !(parent is UIScrollView) { ancestor = parent.superview }
+        guard let view = ancestor as? UIScrollView,view !== scroll else { return }
+        scroll = view
+        let saved = CGFloat(UserDefaults.standard.double(forKey:Self.key))
+        pending = saved > 1 ? saved : nil
+        position = view.observe(\.contentOffset,options:[.new]) { [weak self] view,_ in
+            guard let self,view.isTracking || view.isDragging || view.isDecelerating else { return }
+            self.pending = nil
+            let y = max(0,view.contentOffset.y + view.adjustedContentInset.top)
+            let limit = max(0,view.contentSize.height+view.adjustedContentInset.top+view.adjustedContentInset.bottom-view.bounds.height)
+            let value = min(y,limit)
+            if abs(CGFloat(UserDefaults.standard.double(forKey:HomeScrollMarker.key))-value) > 4 || value == 0 {
+                UserDefaults.standard.set(Double(value),forKey:HomeScrollMarker.key)
+            }
+        }
+        sizeChange = view.observe(\.contentSize,options:[.new]) { [weak self] _,_ in
+            DispatchQueue.main.async { self?.restore() }
+        }
+        DispatchQueue.main.async { [weak self] in self?.restore() }
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { DispatchQueue.main.async { [weak self] in self?.connect() } }
+        else { position = nil; sizeChange = nil; scroll = nil }
+    }
+}
+struct RememberHome:UIViewRepresentable {
+    func makeUIView(context:Context)->HomeScrollMarker { HomeScrollMarker() }
+    func updateUIView(_ uiView:HomeScrollMarker,context:Context) {
+        DispatchQueue.main.async { [weak uiView] in uiView?.connect(); uiView?.restore() }
+    }
+}
+final class MediaChanges:NSObject,ObservableObject,PHPhotoLibraryChangeObserver {
+    var started = false
+    var watching = false
+    var changed = false
+    var current:PHFetchResult<PHAsset>?
+    var incremental:[PHAsset]?
+    let updates = PassthroughSubject<Void,Never>()
+    func watch() {
+        if !watching { watching = true; PHPhotoLibrary.shared().register(self) }
+    }
+    deinit { if watching { PHPhotoLibrary.shared().unregisterChangeObserver(self) } }
+    func photoLibraryDidChange(_ change:PHChange) {
+        DispatchQueue.main.async {
+            guard let before = self.current, let delta = change.changeDetails(for:before) else { return }
+            let after = delta.fetchResultAfterChanges
+            if var items = self.incremental,delta.hasIncrementalChanges,!delta.hasMoves,items.count == before.count {
+                for i in (delta.removedIndexes ?? IndexSet()).reversed() { items.remove(at:i) }
+                for i in delta.insertedIndexes ?? IndexSet() { items.insert(after.object(at:i),at:i) }
+                for i in delta.changedIndexes ?? IndexSet() where i < after.count && i < items.count { items[i] = after.object(at:i) }
+                self.incremental = items.count == after.count ? items : nil
+            } else { self.incremental = nil }
+            self.current = after
+            self.changed = true
+            self.updates.send()
+        }
+    }
+}
+
 struct GroupTiles: View {
     @ObservedObject var shelf = GroupShelf.shared
     let photos:[PHAsset]
@@ -1378,8 +1565,10 @@ struct GroupTiles: View {
     @State private var preview:Deck?
     @State private var create = false
     @State private var name = ""
-    @State private var expanded = false
-    @State private var marked = Set<String>()
+    @AppStorage("unnamedOpen5") private var expanded = false
+    @ObservedObject var selectionState:PeopleSelection
+    @State private var info = ""
+    var marked:Set<String> { selectionState.marked }
     @State private var naming = false
     @State private var deleting = false
     @State private var byID = [String:PHAsset]()
@@ -1402,11 +1591,23 @@ struct GroupTiles: View {
         shelf.groups.append(group); shelf.save(); selected = group
     }
     func toggle(_ key:String) {
-        if !marked.insert(key).inserted { marked.remove(key) }
+        guard !selectionState.busy else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+        withAnimation(.spring(response:0.26,dampingFraction:0.7)) {
+            if !selectionState.marked.insert(key).inserted { selectionState.marked.remove(key) }
+        }
+        trace("group selection count=\(marked.count)")
     }
     func process(_ remove:Bool) {
         let gs = shelf.groups.filter { !$0.pet && marked.contains($0.id.uuidString) }
         let us = shelf.clusters.filter { marked.contains($0.first ?? "") }
+        guard gs.count + us.count == marked.count else { info = "Список изменился. Выберите людей снова."; selectionState.clear(); return }
+        if !remove, gs.count == 1, us.isEmpty, let old = gs.first, let i = shelf.groups.firstIndex(where:{$0.id == old.id}) {
+            let newName = name.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !newName.isEmpty else { return }
+            shelf.groups[i].name = newName
+            shelf.save(); selectionState.clear(); return
+        }
         if let id = shelf.active,gs.contains(where:{$0.id == id}) { shelf.stop() }
         var merged = NamedGroup(name:name.trimmingCharacters(in:.whitespacesAndNewlines),pet:false)
         if merged.name.isEmpty { merged.name = gs.first?.name ?? "Человек" }
@@ -1433,7 +1634,7 @@ struct GroupTiles: View {
         if !remove { shelf.groups.append(merged) }
         UserDefaults.standard.set(Array(ignored),forKey:"ignored4")
         trace("face groups delete=\(remove) count=\(marked.count)")
-        shelf.save(); marked = []
+        shelf.save(); selectionState.clear()
     }
     func tile(_ key:String,_ title:String,_ cover:String?,_ running:Bool,_ pet:Bool,_ open:@escaping ()->Void) -> some View {
         Color.indigo.opacity(0.16).aspectRatio(1,contentMode:.fit)
@@ -1450,28 +1651,55 @@ struct GroupTiles: View {
                         .font(.title2).foregroundStyle(.white,.blue).padding(6).background(.black.opacity(0.35),in:Circle()).padding(6)
                 }
             }.clipShape(RoundedRectangle(cornerRadius:20)).contentShape(Rectangle())
-            .gesture(LongPressGesture(minimumDuration:0.45).exclusively(before:TapGesture()).onEnded { v in
+            .overlay { RoundedRectangle(cornerRadius:20).strokeBorder(Color.accentColor,lineWidth:marked.contains(key) ? 4 : 0) }
+            .scaleEffect(marked.contains(key) ? 0.94 : 1)
+            .animation(.spring(response:0.25,dampingFraction:0.68),value:marked.contains(key))
+            .gesture(LongPressGesture(minimumDuration:0.32).exclusively(before:TapGesture()).onEnded { v in
                 switch v {
                 case .first: if !pet { toggle(key) }
                 case .second: if marked.isEmpty { open() } else if !pet { toggle(key) }
                 }
-            }).accessibilityAddTraits(.isButton).accessibilityAction { open() }
+            }).accessibilityAddTraits(.isButton).accessibilityAction { if marked.isEmpty { open() } else if !pet { toggle(key) } }
     }
-    var selection:some View {
-        HStack {
-            Button("Отмена") { marked = [] }
-            Spacer()
-            Button(marked.count == 1 ? "Назвать" : "Объединить (\(marked.count))") {
-                name = shelf.groups.first(where:{marked.contains($0.id.uuidString)})?.name ?? ""
-                naming = true
-            }.bold()
-            Spacer()
-            Button(role:.destructive) { deleting = true } label: { Image(systemName:"trash").frame(width:40,height:44) }
-        }.padding(.horizontal,6).background(.regularMaterial,in:RoundedRectangle(cornerRadius:15))
+
+    func action(_ value:PeopleAction) {
+        guard !marked.isEmpty,!selectionState.busy else { return }
+        let named = shelf.groups.filter { !$0.pet && marked.contains($0.id.uuidString) }
+        let unknown = shelf.clusters.filter { marked.contains($0.first ?? "") }
+        guard named.count + unknown.count == marked.count else {
+            selectionState.clear(); info = "Список людей изменился. Выберите их ещё раз."; return
+        }
+        switch value {
+        case .name:
+            name = named.first?.name ?? ""
+            naming = true
+        case .delete: deleting = true
+        case .together:
+            let queries = named.map { FaceQuery(ids:$0.examples,hidden:$0.hidden,threshold:$0.threshold) } +
+                unknown.compactMap { ids in ids.first.map { FaceQuery(ids:[$0],hidden:[],threshold:0.56) } }
+            let list = photos, table = byID
+            selectionState.busy = true
+            let job = Task.detached(priority:.userInitiated) { FaceQuery.common(queries,list,table) }
+            selectionState.task = Task { @MainActor in
+                let (hits,missing,problem) = await withTaskCancellationHandler(operation:{ await job.value },onCancel:{ job.cancel() })
+                if Task.isCancelled { return }
+                selectionState.busy = false
+                selectionState.task = nil
+                trace("together people=\(queries.count) matches=\(hits.count) unindexed=\(missing)")
+                let tail = missing == 0 ? "" : " Ещё не проверено снимков: \(missing). Запустите «Найти людей» для обновления базы."
+                if !problem.isEmpty { info = problem }
+                else if hits.isEmpty { info = "Общих снимков в базе нет." + tail }
+                else {
+                    let title = missing == 0 ? "Вместе · \(queries.count)" : "Вместе · часть базы"
+                    preview = Deck(title:title,photos:hits,key:"together")
+                }
+            }
+        }
     }
+
     var discovery: some View {
         VStack {
-            if !marked.isEmpty { selection }
+
             Button { withAnimation { expanded.toggle() } } label: {
                 HStack {
                     Label("Неназванные люди",systemImage:"person.2").bold()
@@ -1481,7 +1709,7 @@ struct GroupTiles: View {
                 }.frame(minHeight:48)
             }.buttonStyle(.plain)
             if expanded {
-                Text("Группы похожих лиц хранятся на iPhone. Удерживайте плитку, чтобы назвать, объединить или удалить.").font(.caption).foregroundStyle(.secondary)
+                Text("Удерживайте плитку и выберите людей. «Вместе» найдёт общие фотографии по базе лиц.").font(.caption).foregroundStyle(.secondary)
                 if shelf.active == nil {
                     Button("Найти людей") { shelf.start(GroupShelf.indexID,photos) }.buttonStyle(.borderedProminent).disabled(photos.isEmpty)
                 } else {
@@ -1499,7 +1727,7 @@ struct GroupTiles: View {
                         }
                     }
                 }
-                if !marked.isEmpty && sets.count > 4 { selection }
+
             }
         }
     }
@@ -1519,13 +1747,15 @@ struct GroupTiles: View {
         }
         .onAppear { byID = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a}) }
         .onChange(of:index.allMedia.id) { _ in byID = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a}) }
+        .onReceive(selectionState.actions) { action($0) }
+        .alert("Вместе",isPresented:Binding(get:{ !info.isEmpty },set:{ if !$0 { info = "" } })) { Button("OK") { info = "" } } message: { Text(info) }
         .alert("Новый альбом RazSwipe",isPresented:$create) {
             TextField("Имя",text:$name)
             Button("Человек · поиск по лицу") { add(false) }
             Button("Питомец · вручную") { add(true) }
             Button("Отмена",role:.cancel) {}
         }
-        .alert("Имя человека",isPresented:$naming) {
+        .alert(marked.count == 1 ? "Переименовать" : "Объединить людей",isPresented:$naming) {
             TextField("Имя",text:$name)
             Button("Сохранить") { process(false) }
             Button("Отмена",role:.cancel) {}
@@ -1691,12 +1921,14 @@ struct Home: View {
     @SceneStorage("query06") private var query = ""
     @State private var results = [Deck]()
     @State private var people = [Deck]()
-    @State private var showRecent = true
-    @State private var homeTab = 0
+    @AppStorage("home5.showRecent") private var showRecent = true
+    @AppStorage("home5.homeTab") private var homeTab = 0
     @FocusState private var typing: Bool
     var animation: Animation? { reduce ? nil : .spring(response: 0.35, dampingFraction: 0.87) }
     @State private var engine = IncrementalSearch()
     @StateObject private var additions = Feed()
+    @StateObject private var selectionState = PeopleSelection()
+    @StateObject private var changes = MediaChanges()
     func refreshResults(_ batch: [String:Finding]? = nil) {
         let terms = Array(Set(prefs.recent + (query.isEmpty ? [] : [query])))
         let source = photos
@@ -1736,6 +1968,7 @@ struct Home: View {
                 trace("search results sets=\(found.count) matches=\(found.reduce(0) { $0 + $1.total })")
                 results = found
                 people = classified
+                if let key = pendingDeck, deck == nil, let old = (found+classified).first(where:{$0.key == key && !$0.photos.isEmpty}) { pendingDeck = nil; deck = old }
 
                 if let opened, opened == deck?.key, let latest = (found+classified).first(where: { $0.key == opened }) {
                     additions.send(latest)
@@ -1753,6 +1986,16 @@ struct Home: View {
         if !query.isEmpty && !scan.paused { scan.start(photos) }
         refreshResults()
     }
+    func restoreDeck(_ catalog:LibraryIndex,_ dates:[Deck]) {
+        guard let key = UserDefaults.standard.string(forKey:"openDeck5") else { return }
+        let choices = [catalog.allMedia] + catalog.categories + catalog.tiles + dates
+        if let item = choices.first(where:{$0.key == key}), !item.photos.isEmpty {
+            deck = item
+        } else if key.hasPrefix("q") || key.hasPrefix("s") {
+            pendingDeck = key
+        } else { UserDefaults.standard.removeObject(forKey:"openDeck5") }
+    }
+    @State private var pendingDeck:String?
     func open(_ item: Deck) {
         trace("open section=\(item.key.prefix(1)) remaining=\(item.photos.count)")
         guard !item.photos.isEmpty else { return }
@@ -1763,6 +2006,8 @@ struct Home: View {
             showRecent = true
         }
         typing = false
+        pendingDeck = nil
+        UserDefaults.standard.set(item.key,forKey:"openDeck5")
         deck = item
     }
     @State private var searchAll = false
@@ -1812,9 +2057,14 @@ struct Home: View {
             mainPage.tabItem { Label("Главный экран",systemImage:"house.fill") }.tag(0)
             settings.tabItem { Label("Настройки", systemImage:"gearshape.fill") }.tag(1)
         }
-        .onAppear { reload() }
+        .onAppear {
+            if !changes.started { changes.started = true; reload() }
+        }
+        .onReceive(changes.updates.debounce(for:.milliseconds(350),scheduler:RunLoop.main)) { _ in
+            if phase == .active && deck == nil && changes.changed { reload(reuse:true) }
+        }
         .task { await UpdateNotice.shared.schedule() }
-        .onChange(of: homeTab) { trace("tab \($0)"); refreshResults() }
+        .onChange(of: homeTab) { trace("tab \($0)"); if $0 == 0 && (!query.isEmpty || !prefs.recent.isEmpty) { refreshResults() } }
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)) { _ in trace("WARN memory pressure") }
         .onChange(of: phase) { value in
             trace("phase \(value) granted=\(scan.systemTask) running=\(scan.running) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
@@ -1824,6 +2074,7 @@ struct Home: View {
                 scan.endTicket()
                 GroupShelf.shared.resume(photos)
                 if PHPhotoLibrary.authorizationStatus(for: .readWrite) != status { reload() }
+                else if changes.changed { reload(reuse:true) }
                 else if scan.resume && !scan.running { scan.start(photos) }
             }
         }
@@ -1835,11 +2086,11 @@ struct Home: View {
         }
         .onReceive(scan.updates) { batch in refreshResults(batch) }
         .onChange(of: showSubjects) { open in
-            if open { scan.start(photos); refreshResults() }
+            if open { scan.start(photos); refreshResults() } else { selectionState.clear() }
         }
         .onChange(of: prefs.recent) { _ in refreshResults() }
         .onChange(of: prefs.names) { _ in trace("contact link changed"); refreshResults() }
-        .onChange(of:prefs.hidden) { _ in trace("layout visibility") }
+        .onChange(of:prefs.hidden) { _ in if prefs.hidden.contains("Люди и животные") { selectionState.clear() }; trace("layout visibility") }
         .onChange(of:prefs.order) { _ in trace("layout order") }
         .alert("Сбросить историю просмотра?", isPresented: $reset) {
             Button("Сбросить", role: .destructive) {
@@ -1870,7 +2121,7 @@ struct Home: View {
                     NavigationLink("Настроить главный экран") {
                         List {
                             Text("Нажмите глаз, чтобы скрыть блок. Перетащите за полоски для изменения порядка. Даты всегда идут от новых к старым.").font(.footnote).foregroundStyle(.secondary)
-                            LayoutEditor(prefs: prefs,title:"Разделы",keys:Preferences.sections,labels:[:])
+                            LayoutEditor(prefs: prefs,title:"Разделы",keys:Preferences.sections,labels:["Случайно":"Вся медиатека"])
                             editor("Типы медиа",index.categories)
                             editor("Альбомы",index.tiles)
                             editor("Люди и животные",Subject.allCases.map { Deck(title:$0.title, photos:[],key:$0.key) })
@@ -1890,15 +2141,15 @@ struct Home: View {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"1.beta4")
+                    LabeledContent("Версия",value:"1.beta5")
                 }
             }.navigationTitle("Настройки")
         }
     }
     @State private var index = LibraryIndex()
-    @State private var expanded = false
-    @State private var showSubjects = false
-    @State private var showAlbums = false
+    @AppStorage("home5.expanded") private var expanded = false
+    @AppStorage("home5.showSubjects") private var showSubjects = false
+    @AppStorage("home5.showAlbums") private var showAlbums = false
     @Environment(\.scenePhase) var phase
     @State private var photos = [PHAsset]()
     @State private var months = [Deck]()
@@ -1908,14 +2159,29 @@ struct Home: View {
     @State private var reset = false
     @State private var generation = UUID()
 
-    func reload() {
+    func afterViewing() {
+        UserDefaults.standard.removeObject(forKey:"openDeck5")
+        if changes.changed || additions.historyChanged || additions.libraryEdited {
+            reload(reuse:!additions.libraryEdited || changes.changed)
+        } else {
+            trace("library kept position")
+            if !query.isEmpty || !prefs.recent.isEmpty { refreshResults() }
+        }
+    }
+    func reload(reuse:Bool = false) {
         guard deck == nil else { return }
+        let cached = reuse ? changes.current : nil
+        let existing = cached == nil ? nil : changes.incremental
+        changes.changed = false
+        additions.libraryEdited = false
+        additions.historyChanged = false
         let token = UUID()
         generation = token
-        trace("library reload")
+        trace("library refresh reuse=\(existing != nil) initial=\(loading)")
         status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             loading = false
+            changes.current = nil; changes.incremental = nil; selectionState.clear()
             scan.stop()
             results = []; people = []; searchID = UUID()
             photos = []
@@ -1923,28 +2189,29 @@ struct Home: View {
             index = LibraryIndex()
             return
         }
-        loading = true
+        changes.watch()
         DispatchQueue.global(qos: .userInitiated).async {
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             options.includeAllBurstAssets = true
             options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
-            let result = PHAsset.fetchAssets(with: options)
-            var list = [PHAsset]()
-            result.enumerateObjects { asset, _, _ in
-                list.append(asset)
-            }
+            let result = cached ?? PHAsset.fetchAssets(with: options)
+            var list = existing ?? []
+            if existing == nil { result.enumerateObjects { asset, _, _ in list.append(asset) } }
             let items = list
             let catalog = LibraryIndex(items, options: options)
             let sections = catalog.history.months(items)
             DispatchQueue.main.async {
                 guard generation == token else { return }
                 trace("library loaded \(items.count)")
+                let initial = loading
+                if !changes.changed { changes.current = result; changes.incremental = items }
                 index = catalog
                 photos = items
                 GroupShelf.shared.resume(items)
                 months = sections
                 loading = false
+                if initial { restoreDeck(catalog,sections) }
                 refreshResults()
                 if (scan.resume || showSubjects || !query.isEmpty || !prefs.recent.isEmpty) && !scan.paused { scan.start(items) }
             }
@@ -1963,6 +2230,7 @@ struct Home: View {
     }
 
     @State private var atEnd = false
+    @State private var startedAtEnd:Bool?
     var mainPage: some View {
         NavigationStack {
             ScrollView {
@@ -1991,14 +2259,18 @@ struct Home: View {
                         }
                     }
 
-                }.padding()
+                }.padding().background(RememberHome().allowsHitTesting(false))
             }
+            .safeAreaInset(edge:.bottom,spacing:0) { PeopleBar(state:selectionState) }
             .navigationTitle("RazSwipe")
             .refreshable { reload() }
-            .simultaneousGesture(DragGesture(minimumDistance:16).onEnded { v in
-                if atEnd && !loading && v.translation.height < -110 && abs(v.translation.width) < 60 { reload() }
+            .simultaneousGesture(DragGesture(minimumDistance:16).onChanged { _ in
+                if startedAtEnd == nil { startedAtEnd = atEnd }
+            }.onEnded { v in
+                defer { startedAtEnd = nil }
+                if startedAtEnd == true && atEnd && !loading && selectionState.marked.isEmpty && v.translation.height < -135 && abs(v.translation.width) < 60 { reload() }
             })
-            .fullScreenCover(item: $deck, onDismiss: { reload() }) { Review(deck: $0, index: index, feed: additions) }
+            .fullScreenCover(item: $deck, onDismiss:afterViewing) { Review(deck: $0, index: index, feed: additions) }
         }
     }
 
@@ -2043,7 +2315,7 @@ struct Home: View {
                 VStack {
                     if groups.isEmpty && !subjects { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
                     else { grid(groups) }
-                    if subjects { GroupTiles(photos:photos,index:index,feed:additions,reload:reload) }
+                    if subjects { GroupTiles(photos:photos,index:index,feed:additions,reload:afterViewing,selectionState:selectionState) }
                 }.transition(.opacity.combined(with: .scale(scale:0.97,anchor:.top)))
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
@@ -2066,7 +2338,7 @@ struct Tile: View {
                 }.opacity(group.finished ? 0.38 : 1)
             }
             .overlay {
-                if #available(iOS 26.0, *), wide && !group.finished {
+                if #available(iOS 26.0, *), wide && group.key != "all" && !group.finished {
                     Color.clear.glassEffect(.clear.interactive(), in: shape).allowsHitTesting(false)
                 }
             }
@@ -2081,7 +2353,7 @@ struct Tile: View {
             .overlay(alignment: .topLeading) {
                 if !group.finished {
                     if wide {
-                        badge("shuffle")
+                        badge(group.key == "all" ? "photo.on.rectangle.angled" : "magnifyingglass")
                     } else if let kind = group.kind { badge(kind.symbol) }
                 }
             }
@@ -2221,6 +2493,7 @@ final class ThumbCell: UICollectionViewCell {
 
 struct ContactSheet: UIViewRepresentable {
     let items:[PHAsset]
+    let section:String
     let select:(Int)->Void
     class GridLayout: UICollectionViewFlowLayout {
         let columns = CGFloat([4,7,10].contains(UserDefaults.standard.integer(forKey:"columns081")) ? UserDefaults.standard.integer(forKey:"columns081") : 10)
@@ -2237,9 +2510,32 @@ struct ContactSheet: UIViewRepresentable {
     }
     class Model: NSObject,UICollectionViewDataSource,UICollectionViewDelegate {
         var parent:ContactSheet
+        var restored = false
         init(_ value:ContactSheet) { parent = value }
+        func remember(_ view:UICollectionView,_ pos:Int) {
+            guard parent.items.indices.contains(pos) else { return }
+            UserDefaults.standard.set(["key":parent.section,"id":parent.items[pos].localIdentifier,"index":pos],forKey:"lastGrid5")
+        }
+        func scrollViewDidScroll(_ scrollView:UIScrollView) {
+            guard restored,let view = scrollView as? UICollectionView,view.isDragging || view.isDecelerating,
+                  let pos = view.indexPathsForVisibleItems.map(\.item).min() else { return }
+            remember(view,pos)
+        }
+        func restore(_ view:UICollectionView) {
+            guard !restored,!parent.items.isEmpty else { return }
+            restored = true
+            guard let state = UserDefaults.standard.dictionary(forKey:"lastGrid5"),
+                  state["key"] as? String == parent.section,let id = state["id"] as? String else { return }
+            let target = parent.items.firstIndex(where:{$0.localIdentifier == id}) ?? min(parent.items.count-1,state["index"] as? Int ?? 0)
+            guard target > 0 else { return }
+            DispatchQueue.main.async { [weak view] in
+                guard let view, target < view.numberOfItems(inSection:0), !view.isDragging else { return }
+                view.layoutIfNeeded()
+                view.scrollToItem(at:IndexPath(item:target,section:0),at:.top,animated:false)
+            }
+        }
         func collectionView(_ view:UICollectionView,numberOfItemsInSection section:Int) -> Int { parent.items.count }
-        func collectionView(_ view:UICollectionView,didSelectItemAt indexPath:IndexPath) { parent.select(indexPath.item) }
+        func collectionView(_ view:UICollectionView,didSelectItemAt indexPath:IndexPath) { remember(view,indexPath.item); parent.select(indexPath.item) }
         func collectionView(_ view:UICollectionView,cellForItemAt indexPath:IndexPath) -> UICollectionViewCell {
             let cell = view.dequeueReusableCell(withReuseIdentifier:"thumb",for:indexPath) as! ThumbCell
             let asset = parent.items[indexPath.item]
@@ -2270,6 +2566,7 @@ struct ContactSheet: UIViewRepresentable {
         let old = context.coordinator.parent.items
         context.coordinator.parent = self
         if old.count != items.count || old.first?.localIdentifier != items.first?.localIdentifier { uiView.reloadData() }
+        context.coordinator.restore(uiView)
     }
 }
 
@@ -2510,7 +2807,7 @@ struct SwipeTutorial: View {
                     Image(systemName:"arrow.right")
                     FaceMeter(fraction:percent)
                 }
-                Text("Нажмите «Найти людей». Удерживайте плитку, чтобы назвать человека или объединить несколько групп.").multilineTextAlignment(.center)
+                Text("Нажмите «Найти людей». Удерживайте плитку. Отметьте людей и нажмите «Вместе», чтобы найти их общие снимки.").multilineTextAlignment(.center)
                 HStack {
                     ForEach(0..<3,id:\.self) { i in
                         Image(systemName:"person.crop.circle.fill").font(.largeTitle).foregroundStyle(.indigo)
@@ -2566,6 +2863,7 @@ struct Review: View {
 
     func updated(_ asset:PHAsset) {
         let id = asset.localIdentifier
+        feed.libraryEdited = true
         PreviewPool.shared.cache.removeObject(forKey:id as NSString)
         if let n = queue.firstIndex(where:{$0.localIdentifier == id}) { queue[n] = asset }
         if let n = deck.photos.firstIndex(where:{$0.localIdentifier == id}) { deck.photos[n] = asset }
@@ -2584,7 +2882,7 @@ struct Review: View {
             ProgressView(value:Meter(done:deck.done,total:deck.total).ratio).tint(.mint).padding(.horizontal)
             if queue.isEmpty { Spacer(); Text("Всё просмотрено").foregroundStyle(.secondary); Spacer() }
 
-            ContactSheet(items:queue) { i in
+            ContactSheet(items:queue,section:deck.key) { i in
                 guard queue.indices.contains(i) else { return }
                 if i > 0 { queue = Array(queue[i...]) + Array(queue[..<i]) }
                 browsing = false
@@ -2723,6 +3021,8 @@ struct Review: View {
                 seen.formUnion(pairs.map { $0.0.localIdentifier })
                 trace("saved trash=\(trash.count) stars=\(stars.count)")
                 UserDefaults.standard.set(Array(seen), forKey: "seen")
+                feed.historyChanged = true
+                if !trash.isEmpty || !stars.isEmpty || !existing.isEmpty || !fresh.isEmpty { feed.libraryEdited = true }
                 returnToGrid(saved:true)
             } catch { failure("photo changes",error); self.error = error.localizedDescription }
         }
