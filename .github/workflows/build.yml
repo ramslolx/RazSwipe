@@ -27,11 +27,16 @@ jobs:
           cat > ProgressTest.swift <<'SWIFT'
           import Foundation
           import CoreGraphics
+          import Accelerate
+          import SQLite3
+          func trace(_ message:String) { print(message) }
+          func failure(_ message:String,_ err:Error?) { fatalError(message) }
           struct PHAsset { let localIdentifier: String; var creationDate: Date? = nil }
           enum Kind { case photo }
           SWIFT
           sed -n '/^struct Deck:/,/^struct Ring:/p' RazSwipe.swift | sed '$d' >> ProgressTest.swift
           sed -n '/^struct NamedGroup:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
+          sed -n '/^struct FaceClusters {/,/^}/p; /^final class FaceCache:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum CropMath {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum Vocabulary {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           cat >> ProgressTest.swift <<'SWIFT'
@@ -46,6 +51,26 @@ jobs:
           precondition(g.selected == ["c"])
           g.hidden.insert("c")
           precondition(g.selected.isEmpty)
+          var faceA = [Float](repeating:0,count:128)
+          var faceB = faceA
+          faceA[0] = 1
+          faceB[1] = 1
+          let db = FaceCache.shared
+          db.put("group",2,[faceA,faceB])
+          db.put("empty",1,[])
+          precondition(db.read("empty",1) == [])
+          precondition(db.read("group",2) == [faceA,faceB])
+          precondition(db.read("group",3) == nil)
+          db.prune(["empty"])
+          precondition(db.read("group",2) == nil)
+          var clusters = FaceClusters()
+          clusters.add("a",[faceA])
+          clusters.add("b",[faceB])
+          clusters.add("c",[faceA,faceB])
+          precondition(clusters.results([]).count == 2)
+          precondition(clusters.results(["a"]) == [["b","c"]])
+          g.linked = ["d","c"]
+          precondition(g.selected == ["d"])
           let legacy = Vocabulary.cleaned("bus " + Vocabulary.dictionary[0].1)
           precondition(legacy.contains("автобус") && !legacy.contains("такси") && !legacy.contains("машины"))
           precondition(!Vocabulary.keywords(["sky"],0).contains("закат"))
@@ -114,7 +139,14 @@ jobs:
       - name: Verify iPhone binary
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
+          test -d Payload/RazSwipe.app/SFace.mlmodelc
           test -s Payload/RazSwipe.app/face.onnx
           test -s Payload/RazSwipe.app/detect.onnx
           if otool -L Payload/RazSwipe.app/RazSwipe | grep -q opencv2.framework; then exit 1; fi
           shasum -a 256 RazSwipe.ipa > SHA256.txt
+      - name: Publish RazSwipe 1.beta4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v1.beta4 >/dev/null 2>&1; then exit 0; fi
+          gh release create v1.beta4 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta4" --notes "iPhone · iOS 16+. Общая база лиц, Core ML, неназванные люди и фоновая обработка на зарядке. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
