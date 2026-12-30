@@ -1,5 +1,6 @@
 import SwiftUI
 import Photos
+import Vision
 import AVFoundation
 import ImageIO
 
@@ -34,9 +35,188 @@ struct Deck: Identifiable {
     let photos: [PHAsset]
     var random = false
     var kind: Kind? = nil
+    var done = 0
+    var cover: PHAsset? = nil
+    var total: Int { done + photos.count }
+    var finished: Bool { total > 0 && photos.isEmpty }
 }
 
+struct History {
+    let seen: Set<String>
+    var missing: [String: Int] = [:]
+    static let key = "removedGroups04"
+    static var removed: [String: [String]] {
+        get { UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+    init(_ live: [PHAsset]) {
+        seen = Set(UserDefaults.standard.stringArray(forKey: "seen") ?? [])
+        let current = Set(live.map(\.localIdentifier))
+        for (id, keys) in Self.removed where seen.contains(id) && !current.contains(id) {
+            for key in Set(keys) { missing[key, default: 0] += 1 }
+        }
+    }
+    func make(_ key: String, _ title: String, _ items: [PHAsset], kind: Kind? = nil) -> Deck {
+        let left = items.filter { !seen.contains($0.localIdentifier) }
+        return Deck(title: title, photos: left, random: key == "all", kind: kind,
+                    done: items.count - left.count + (missing[key] ?? 0), cover: left.first ?? items.first)
+    }
+    static func month(_ asset: PHAsset) -> String {
+        guard let date = asset.creationDate else { return "m000000" }
+        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month], from: date)
+        return String(format: "m%04d%02d", parts.year ?? 0, parts.month ?? 0)
+    }
+    func months(_ live: [PHAsset]) -> [Deck] {
+        let groups = Dictionary(grouping: live, by: Self.month)
+        let names = ["Январь","Февраль","Март","Апрель","Май","Июнь","Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"]
+        return Set(groups.keys).union(missing.keys.filter { $0.hasPrefix("m") }).sorted(by: >).map { key in
+            let month = Int(key.suffix(2)) ?? 0
+            let year = key.dropFirst().dropLast(2)
+            let title = (1...12).contains(month) ? "\(names[month-1]) \(year)" : "Без даты"
+            return make(key, title, groups[key] ?? [])
+        }
+    }
+}
+
+struct Meter {
+    let done: Int
+    let total: Int
+    var ratio: Double { total > 0 ? min(1, Double(done) / Double(total)) : 0 }
+    var percent: Int { total > 0 ? min(100, done * 100 / total) : 0 }
+}
+
+struct Ring: View {
+    let value: Meter
+    let size: CGFloat
+    var body: some View {
+        ZStack {
+            Circle().fill(.black.opacity(0.52))
+            Circle().stroke(.white.opacity(0.23), lineWidth: size * 0.075)
+            Circle().trim(from: 0, to: value.ratio)
+                .stroke(.mint, style: StrokeStyle(lineWidth: size * 0.075, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Text("\(value.percent)%").font(.system(size: size * 0.257, weight: .bold, design: .rounded))
+                .monospacedDigit().foregroundStyle(.white)
+        }.frame(width: size, height: size)
+        .accessibilityElement(children: .ignore).accessibilityLabel("Разобрано \(value.percent)%")
+    }
+}
+
+enum Subject: Int, CaseIterable {
+    case person = 1, group = 2, cat = 4, dog = 8
+    var key: String { "s\(rawValue)" }
+    var title: String {
+        switch self {
+        case .person: return "Один человек"
+        case .group: return "Несколько людей"
+        case .cat: return "Кошки"
+        case .dog: return "Собаки"
+        }
+    }
+    static func classify(_ asset: PHAsset) -> Int? {
+        let opts = PHImageRequestOptions()
+        opts.isSynchronous = true
+        opts.isNetworkAccessAllowed = false
+        opts.resizeMode = .fast
+        opts.deliveryMode = .highQualityFormat
+        var image: UIImage?
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 560, height: 560),
+            contentMode: .aspectFit, options: opts) { value, _ in image = value }
+        guard let image, let cg = image.cgImage else { return nil }
+        let orientation: CGImagePropertyOrientation
+        switch image.imageOrientation {
+        case .down: orientation = .down
+        case .left: orientation = .left
+        case .right: orientation = .right
+        case .upMirrored: orientation = .upMirrored
+        case .downMirrored: orientation = .downMirrored
+        case .leftMirrored: orientation = .leftMirrored
+        case .rightMirrored: orientation = .rightMirrored
+        default: orientation = .up
+        }
+        let faces = VNDetectFaceRectanglesRequest()
+        let pets = VNRecognizeAnimalsRequest()
+        do {
+            try VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([faces, pets])
+        } catch { return nil }
+        let count = faces.results?.count ?? 0
+        var mask = count > 1 ? Subject.group.rawValue : (count == 1 ? Subject.person.rawValue : 0)
+        for observation in pets.results ?? [] {
+            guard let label = observation.labels.first, label.confidence >= 0.55 else { continue }
+            if label.identifier.lowercased() == "cat" { mask |= Subject.cat.rawValue }
+            if label.identifier.lowercased() == "dog" { mask |= Subject.dog.rawValue }
+        }
+        return mask
+    }
+}
+
+struct SubjectPanel: View {
+    let assets: [PHAsset]
+    let history: History
+    let grid: ([Deck]) -> AnyView
+    @State private var count = 0
+    @State private var skipped = 0
+    @State private var groups = [Deck]()
+    @State private var complete = false
+    @State private var pass = UUID()
+    var body: some View {
+        VStack(spacing: 12) {
+            if !complete {
+                ProgressView(value: Double(count), total: Double(max(1,assets.count)))
+                Text("Поиск на iPhone · \(count) из \(assets.count)").font(.caption)
+            }
+            grid(groups)
+            if complete && groups.isEmpty { Text("Люди и животные не найдены").font(.footnote) }
+            if skipped > 0 {
+                Text("Недоступно миниатюр: \(skipped)").font(.caption)
+                if complete { Button("Повторить поиск") { pass = UUID() } }
+            }
+            Text("Поиск по лицам и питомцам на миниатюрах. Для видео проверяется обложка.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.task(id: pass) {
+            complete = false
+            let task = Task.detached(priority: .utility) { [self] in
+                var cache = UserDefaults.standard.dictionary(forKey: "subjects04") as? [String: Int] ?? [:]
+                var sets = [Int: [PHAsset]]()
+                var missed = 0
+                var changed = false
+                var last = Date()
+                defer { if changed { UserDefaults.standard.set(cache, forKey: "subjects04") } }
+                for (n,item) in assets.enumerated() {
+                    if Task.isCancelled { return }
+                    let id = item.localIdentifier
+                    if cache[id] == nil {
+                        cache[id] = autoreleasepool { Subject.classify(item) }
+                        changed = true
+                    }
+                    if let bits = cache[id] {
+                        for subject in Subject.allCases where bits & subject.rawValue != 0 {
+                            sets[subject.rawValue, default: []].append(item)
+                        }
+                    } else { missed += 1 }
+                    if Date().timeIntervalSince(last) > 1.5 || n + 1 == assets.count {
+                        let decks = Subject.allCases.map { history.make($0.key, $0.title, sets[$0.rawValue] ?? []) }.filter { $0.total > 0 }
+                        if changed { UserDefaults.standard.set(cache, forKey: "subjects04"); changed = false }
+                        let unavailable = missed
+                        await MainActor.run {
+                            if !Task.isCancelled { groups = decks; count = n + 1; skipped = unavailable }
+                        }
+                        last = Date()
+                    }
+                }
+                if assets.isEmpty {
+                    let decks = Subject.allCases.map { history.make($0.key, $0.title, []) }.filter { $0.total > 0 }
+                    await MainActor.run { groups = decks }
+                }
+            }
+            await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+            if !Task.isCancelled { complete = true }
+        }
+    }
+}
 struct LibraryIndex {
+    var history = History([])
+    var allMedia = Deck(title: "Случайно", photos: [])
     var types = [String: Kind]()
     var categories = [Deck]()
     var albums = [PHAssetCollection]()
@@ -44,6 +224,8 @@ struct LibraryIndex {
     var tiles = [Deck]()
     init() {}
     init(_ photos: [PHAsset], options: PHFetchOptions) {
+        history = History(photos)
+        allMedia = history.make("all", "Случайно", photos)
         let available = Set(photos.map(\.localIdentifier))
         var animated = Set<String>()
         let gifs = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumAnimated, options: nil)
@@ -62,7 +244,7 @@ struct LibraryIndex {
             types[asset.localIdentifier] = kind
             groups[kind, default: []].append(asset)
         }
-        categories = Kind.allCases.map { Deck(title: $0.title, photos: groups[$0] ?? [], kind: $0) }
+        categories = Kind.allCases.map { history.make("k\($0.rawValue)", $0.title, groups[$0] ?? [], kind: $0) }
         let all = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
         for i in 0..<all.count {
             let album = all.object(at: i)
@@ -76,18 +258,19 @@ struct LibraryIndex {
                     membership[item.localIdentifier, default: []].insert(album.localIdentifier)
                 }
             }
-            if !remaining.isEmpty {
-                tiles.append(Deck(title: album.localizedTitle ?? "Альбом", photos: remaining))
-            }
+            let tile = history.make("a" + album.localIdentifier, album.localizedTitle ?? "Альбом", remaining)
+            if tile.total > 0 { tiles.append(tile) }
         }
         let favorites = photos.filter(\.isFavorite)
-        if !favorites.isEmpty { tiles.insert(Deck(title: "Избранное", photos: favorites), at: 0) }
+        let fav = history.make("fav", "Избранное", favorites)
+        if fav.total > 0 { tiles.insert(fav, at: 0) }
     }
 }
 
 struct Home: View {
     @State private var index = LibraryIndex()
     @State private var expanded = false
+    @State private var showSubjects = false
     @State private var showAlbums = false
     @Environment(\.scenePhase) var phase
     @State private var photos = [PHAsset]()
@@ -112,7 +295,6 @@ struct Home: View {
         }
         loading = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let seen = Set(UserDefaults.standard.stringArray(forKey: "seen") ?? [])
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             options.includeAllBurstAssets = true
@@ -120,21 +302,11 @@ struct Home: View {
             let result = PHAsset.fetchAssets(with: options)
             var list = [PHAsset]()
             result.enumerateObjects { asset, _, _ in
-                if !seen.contains(asset.localIdentifier) { list.append(asset) }
-            }
-            let cal = Calendar(identifier: .gregorian)
-            let groups = Dictionary(grouping: list) { asset in
-                asset.creationDate.flatMap { cal.dateInterval(of: .month, for: $0)?.start } ?? Date.distantPast
-            }
-            let fmt = DateFormatter()
-            fmt.locale = Locale(identifier: "ru_RU")
-            fmt.dateFormat = "LLLL yyyy"
-            let sections = groups.keys.sorted(by: >).map { date in
-                Deck(title: date == .distantPast ? "Без даты" : fmt.string(from: date).capitalized,
-                     photos: groups[date] ?? [])
+                list.append(asset)
             }
             let items = list
             let catalog = LibraryIndex(items, options: options)
+            let sections = catalog.history.months(items)
             DispatchQueue.main.async {
                 guard generation == token else { return }
                 index = catalog
@@ -149,26 +321,8 @@ struct Home: View {
     func grid(_ decks: [Deck]) -> some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
             ForEach(decks) { group in
-                Button {
-                    deck = group
-                } label: {
-                    Color(white: 0.22).aspectRatio(1, contentMode: .fit)
-                        .overlay { if let first = group.photos.first { Cover(photo: first) } }
-                        .overlay {
-                            LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .center, endPoint: .bottom)
-                        }
-                        .overlay(alignment: .topLeading) {
-                            if let kind = group.kind {
-                                Image(systemName: kind.symbol).foregroundStyle(.white).padding(10)
-                                    .background(.black.opacity(0.35), in: Circle()).padding(10)
-                            }
-                        }
-                        .overlay(alignment: .bottomLeading) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(group.title).font(.headline).lineLimit(2).minimumScaleFactor(0.8)
-                                Text("\(group.photos.count)").font(.caption.monospacedDigit())
-                            }.foregroundStyle(.white).padding(12)
-                        }.clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                Button { deck = group } label: {
+                    Tile(group: group, wide: false).contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(group.photos.isEmpty)
             }
         }
@@ -195,7 +349,7 @@ struct Home: View {
                             library
                         }
                     }
-                    Text("RazSwipe  ·  0.3").font(.footnote).foregroundStyle(.secondary)
+                    Text("RazSwipe  ·  0.4").font(.footnote).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity).padding(.vertical, 16)
                 }.padding()
             }
@@ -203,6 +357,7 @@ struct Home: View {
             .toolbar { Button { reload() } label: { Label("Обновить", systemImage: "arrow.clockwise") }.disabled(loading) }
             .alert("Сбросить историю просмотра?", isPresented: $reset) {
                 Button("Сбросить", role: .destructive) {
+                    History.removed = [:]
                     UserDefaults.standard.removeObject(forKey: "seen")
                     reload()
                 }
@@ -214,59 +369,98 @@ struct Home: View {
     }
 
     @ViewBuilder var library: some View {
-        Button {
-            deck = Deck(title: "Случайно", photos: photos, random: true)
-        } label: {
-            GeometryReader { geo in
-                let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-                ZStack {
-                    LinearGradient(colors: [.indigo, .black], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    if let first = photos.first {
-                        Cover(photo: first).id(first.localIdentifier).saturation(1.25)
-                    }
-                    Color.black.opacity(0.32)
-                    if #available(iOS 26.0, *) {
-                        Color.clear.glassEffect(.regular.tint(Color.black.opacity(0.18)).interactive(), in: shape)
-                    } else {
-                        shape.fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
-                    }
-                    HStack {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Случайно").font(.title2.bold()).minimumScaleFactor(0.75)
-                            Text("Осталось \(photos.count)").font(.subheadline.monospacedDigit())
-                        }
-                        Spacer()
-                        Image(systemName: "shuffle").font(.largeTitle.bold())
-                    }.foregroundStyle(.white).shadow(radius: 5).padding(20)
-                }.frame(width: geo.size.width, height: max(1, (geo.size.width - 12) / 2))
-                .clipShape(shape).overlay(shape.strokeBorder(.white.opacity(0.32)))
-            }.aspectRatio(2, contentMode: .fit).padding(.bottom, -6)
-        }.buttonStyle(.plain).disabled(photos.isEmpty)
-        if photos.isEmpty { Text("Нет доступных материалов") }
+        Button { deck = index.allMedia } label: {
+            Tile(group: index.allMedia, wide: true)
+        }.buttonStyle(.plain).disabled(index.allMedia.photos.isEmpty)
+        if index.allMedia.total == 0 { Text("Нет доступных материалов") }
         panel("Даты", icon: "calendar", open: $expanded, groups: months)
         panel("Альбомы", icon: "rectangle.stack", open: $showAlbums, groups: index.tiles)
         Text("Типы медиа").font(.title2.bold())
         grid(index.categories)
+        panel("Люди и животные", icon: "pawprint", open: $showSubjects, groups: [], subjects: true)
         Button("Начать просмотр заново") { reset = true }.font(.subheadline)
     }
 
-    func panel(_ title: String, icon: String, open: Binding<Bool>, groups: [Deck]) -> some View {
-        VStack(spacing: 12) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.22)) { open.wrappedValue.toggle() }
-            } label: {
+    func panel(_ title: String, icon: String, open: Binding<Bool>, groups: [Deck], subjects: Bool = false) -> some View {
+        VStack(spacing: 10) {
+            Button { open.wrappedValue.toggle() } label: {
                 HStack {
                     Label(title, systemImage: icon).font(.headline)
                     Spacer()
-                    Text("\(groups.count)").foregroundStyle(.secondary)
-                    Image(systemName: "chevron.down").rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
-                }.padding(.horizontal, 4).frame(minHeight: 34).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+                    if !subjects { Text("\(groups.count)").foregroundStyle(.secondary) }
+                    Image(systemName: open.wrappedValue ? "chevron.up" : "chevron.down")
+                }.padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).contentShape(Rectangle()).zIndex(2)
             if open.wrappedValue {
-                if groups.isEmpty { Text("Пока пусто").foregroundStyle(.secondary) }
-                grid(groups)
+                if subjects {
+                    if deck == nil && phase == .active {
+                        SubjectPanel(assets: photos, history: index.history) { AnyView(grid($0)) }
+                    }
+                } else if groups.isEmpty { Text("Пока пусто").foregroundStyle(.secondary) }
+                else { grid(groups) }
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
+    }
+}
+
+struct Tile: View {
+    let group: Deck
+    let wide: Bool
+    var value: Meter { Meter(done: group.done, total: group.total) }
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: wide ? 24 : 20, style: .continuous)
+        Color.clear.aspectRatio(wide ? 2 : 1, contentMode: .fit)
+            .overlay {
+                ZStack {
+                    LinearGradient(colors: [Color(white: 0.36), Color(white: 0.11)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    if let image = group.cover { Cover(photo: image).id(image.localIdentifier) }
+                    LinearGradient(colors: [.black.opacity(0.06), .black.opacity(0.03), .black.opacity(0.82)],
+                        startPoint: .top, endPoint: .bottom)
+                }.opacity(group.finished ? 0.38 : 1)
+            }
+            .overlay {
+                if #available(iOS 26.0, *), wide && !group.finished {
+                    Color.clear.glassEffect(.clear.interactive(), in: shape).allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if !group.finished {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(group.title).font(wide ? .title2.bold() : .headline).lineLimit(2).minimumScaleFactor(0.7)
+                        Text("Осталось \(group.photos.count)").font(.caption.monospacedDigit())
+                    }.foregroundStyle(.white).shadow(radius: 3).padding(wide ? 18 : 12)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if !group.finished {
+                    if wide {
+                        badge("shuffle")
+                    } else if let kind = group.kind { badge(kind.symbol) }
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if group.total > 0 && !group.finished {
+                    Ring(value: value, size: wide ? 64 : 44).padding(wide ? 16 : 12)
+                }
+            }
+            .overlay {
+                if group.finished {
+                    Ring(value: value, size: wide ? 96 : 76)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if group.finished {
+                    Text(group.title).font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                        .padding(.horizontal, 6).padding(.bottom, 7)
+                }
+            }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.white.opacity(wide ? 0.4 : 0.15), lineWidth: 1))
+            .contentShape(Rectangle())
+    }
+    func badge(_ name: String) -> some View {
+        Image(systemName: name).foregroundStyle(.white).padding(10)
+            .background(.black.opacity(0.35), in: Circle()).padding(10)
     }
 }
 
@@ -280,7 +474,7 @@ struct Cover: View {
                 Image(uiImage: image).resizable().scaledToFill()
                     .frame(width: geo.size.width, height: geo.size.height).clipped()
             }
-        }.onAppear {
+        }.allowsHitTesting(false).onAppear {
             let opts = PHImageRequestOptions()
             opts.isNetworkAccessAllowed = true
             opts.resizeMode = .fast
@@ -403,6 +597,16 @@ struct Review: View {
         busy = true
         let pairs = Array(zip(queue, choices))
         let trash = pairs.filter { $0.1.pick == .trash }.map { $0.0 }
+        let labels = UserDefaults.standard.dictionary(forKey: "subjects04") as? [String: Int] ?? [:]
+        var removed = History.removed
+        for item in trash {
+            let id = item.localIdentifier
+            var keys = ["all", History.month(item), "k\((index.types[id] ?? .photo).rawValue)"]
+            if item.isFavorite { keys.append("fav") }
+            for album in index.membership[id] ?? [] { keys.append("a" + album) }
+            for subject in Subject.allCases where (labels[id] ?? 0) & subject.rawValue != 0 { keys.append(subject.key) }
+            removed[id] = keys
+        }
         let stars = pairs.filter { $0.1.pick == .star && !$0.0.isFavorite }.map { $0.0 }
         let existing = Dictionary(grouping: pairs.filter { $0.1.target != nil }) { $0.1.target!.localIdentifier }
         let fresh = Dictionary(grouping: pairs.filter { $0.1.newName != nil }) { $0.1.newName! }
@@ -424,6 +628,7 @@ struct Review: View {
                         }
                     }
                 }
+                if !trash.isEmpty { History.removed = removed }
                 var seen = Set(UserDefaults.standard.stringArray(forKey: "seen") ?? [])
                 seen.formUnion(pairs.map { $0.0.localIdentifier })
                 UserDefaults.standard.set(Array(seen), forKey: "seen")
@@ -499,7 +704,7 @@ struct Review: View {
                     Image(systemName: "arrow.uturn.backward").frame(width: 50, height: 44)
                 }.accessibilityLabel("Отменить свайп").disabled(choices.isEmpty)
             }
-            ProgressView(value: Double(choices.count), total: Double(max(1, queue.count)))
+
             HStack {
                 Text(deck.title).font(.headline).lineLimit(1)
                 Spacer()
@@ -538,6 +743,11 @@ struct Review: View {
                 Spacer()
             }
             controls
+            let progress = Meter(done: deck.done + choices.count, total: deck.total)
+            HStack(spacing: 10) {
+                ProgressView(value: progress.ratio).tint(.mint)
+                Text("\(progress.percent)%").font(.subheadline.bold()).monospacedDigit()
+            }.animation(.easeOut(duration: 0.22), value: progress.done)
             Text("При выходе выбор применится").font(.footnote).foregroundStyle(.secondary)
         }.padding().disabled(busy).interactiveDismissDisabled()
         .overlay { if busy { ProgressView("Сохранение…").padding().background(.regularMaterial) } }
