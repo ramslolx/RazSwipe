@@ -1,6 +1,9 @@
 import SwiftUI
 import Photos
 import Vision
+import Contacts
+import ContactsUI
+import BackgroundTasks
 import AVFoundation
 import ImageIO
 
@@ -26,17 +29,19 @@ enum Kind: Int, CaseIterable {
 
 @main
 struct RazSwipe: App {
+    init() { _ = ScannerStore.shared }
     var body: some Scene { WindowGroup { Home() } }
 }
 
 struct Deck: Identifiable {
     let id = UUID()
-    let title: String
+    var title: String
     let photos: [PHAsset]
     var random = false
     var kind: Kind? = nil
     var done = 0
     var cover: PHAsset? = nil
+    var key = ""
     var total: Int { done + photos.count }
     var finished: Bool { total > 0 && photos.isEmpty }
 }
@@ -59,7 +64,7 @@ struct History {
     func make(_ key: String, _ title: String, _ items: [PHAsset], kind: Kind? = nil) -> Deck {
         let left = items.filter { !seen.contains($0.localIdentifier) }
         return Deck(title: title, photos: left, random: key == "all", kind: kind,
-                    done: items.count - left.count + (missing[key] ?? 0), cover: left.first ?? items.first)
+                    done: items.count - left.count + (missing[key] ?? 0), cover: left.first ?? items.first, key: key)
     }
     static func month(_ asset: PHAsset) -> String {
         guard let date = asset.creationDate else { return "m000000" }
@@ -113,7 +118,7 @@ enum Subject: Int, CaseIterable {
         case .dog: return "Собаки"
         }
     }
-    static func classify(_ asset: PHAsset) -> Int? {
+    static func classify(_ asset: PHAsset) -> Finding? {
         let opts = PHImageRequestOptions()
         opts.isSynchronous = true
         opts.isNetworkAccessAllowed = false
@@ -136,8 +141,10 @@ enum Subject: Int, CaseIterable {
         }
         let faces = VNDetectFaceRectanglesRequest()
         let pets = VNRecognizeAnimalsRequest()
+        let tags = VNClassifyImageRequest()
+        for request in [tags, pets, faces] as [VNRequest] { request.usesCPUOnly = true }
         do {
-            try VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([faces, pets])
+            try VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([faces, pets, tags])
         } catch { return nil }
         let count = faces.results?.count ?? 0
         var mask = count > 1 ? Subject.group.rawValue : (count == 1 ? Subject.person.rawValue : 0)
@@ -146,72 +153,249 @@ enum Subject: Int, CaseIterable {
             if label.identifier.lowercased() == "cat" { mask |= Subject.cat.rawValue }
             if label.identifier.lowercased() == "dog" { mask |= Subject.dog.rawValue }
         }
-        return mask
+        let labels = (tags.results ?? []).prefix(18).filter { $0.confidence > 0.12 }.map(\.identifier)
+        return Finding(mask: mask, words: Vocabulary.keywords(labels, mask), modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
     }
 }
 
-struct SubjectPanel: View {
-    let assets: [PHAsset]
-    let history: History
-    let grid: ([Deck]) -> AnyView
-    @State private var count = 0
-    @State private var skipped = 0
-    @State private var groups = [Deck]()
-    @State private var complete = false
-    @State private var pass = UUID()
-    var body: some View {
-        VStack(spacing: 12) {
-            if !complete {
-                ProgressView(value: Double(count), total: Double(max(1,assets.count)))
-                Text("Поиск на iPhone · \(count) из \(assets.count)").font(.caption)
-            }
-            grid(groups)
-            if complete && groups.isEmpty { Text("Люди и животные не найдены").font(.footnote) }
-            if skipped > 0 {
-                Text("Недоступно миниатюр: \(skipped)").font(.caption)
-                if complete { Button("Повторить поиск") { pass = UUID() } }
-            }
-            Text("Поиск по лицам и питомцам на миниатюрах. Для видео проверяется обложка.")
-                .font(.caption).foregroundStyle(.secondary)
-        }.task(id: pass) {
-            complete = false
-            let task = Task.detached(priority: .utility) { [self] in
-                var cache = UserDefaults.standard.dictionary(forKey: "subjects04") as? [String: Int] ?? [:]
-                var sets = [Int: [PHAsset]]()
-                var missed = 0
-                var changed = false
-                var last = Date()
-                defer { if changed { UserDefaults.standard.set(cache, forKey: "subjects04") } }
-                for (n,item) in assets.enumerated() {
-                    if Task.isCancelled { return }
-                    let id = item.localIdentifier
-                    if cache[id] == nil {
-                        cache[id] = autoreleasepool { Subject.classify(item) }
-                        changed = true
-                    }
-                    if let bits = cache[id] {
-                        for subject in Subject.allCases where bits & subject.rawValue != 0 {
-                            sets[subject.rawValue, default: []].append(item)
-                        }
-                    } else { missed += 1 }
-                    if Date().timeIntervalSince(last) > 1.5 || n + 1 == assets.count {
-                        let decks = Subject.allCases.map { history.make($0.key, $0.title, sets[$0.rawValue] ?? []) }.filter { $0.total > 0 }
-                        if changed { UserDefaults.standard.set(cache, forKey: "subjects04"); changed = false }
-                        let unavailable = missed
-                        await MainActor.run {
-                            if !Task.isCancelled { groups = decks; count = n + 1; skipped = unavailable }
-                        }
-                        last = Date()
-                    }
-                }
-                if assets.isEmpty {
-                    let decks = Subject.allCases.map { history.make($0.key, $0.title, []) }.filter { $0.total > 0 }
-                    await MainActor.run { groups = decks }
-                }
-            }
-            await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
-            if !Task.isCancelled { complete = true }
+
+struct Finding: Codable {
+    let mask: Int
+    let words: String
+    let modified: Double
+}
+
+enum Vocabulary {
+    static let dictionary: [(String,String)] = [
+        ("car automobile vehicle truck sedan taxi suv van motor_vehicle sports_car bus", "машина машины машин автомобиль автомобили авто транспорт грузовик автобус такси"),
+        ("city cityscape urban downtown skyline skyscraper street building architecture town", "город города городской улица здания архитектура небоскреб"),
+        ("ocean sea beach coastline seaside shore", "море океан пляж берег"),
+        ("water lake river waterfall", "река озеро вода водопад"),
+        ("landscape nature forest tree mountain park outdoors grass", "природа лес деревья горы парк пейзаж"),
+        ("flower plant blossom", "цветы растения цветок"),
+        ("food dish meal fruit pizza cake dessert restaurant", "еда продукты блюда ресторан"),
+        ("sky cloud sunset sunrise", "небо облака закат рассвет"),
+        ("snow winter ice", "снег зима лед"),
+        ("bicycle bike motorcycle", "велосипед мотоцикл"),
+        ("bird", "птица птицы"),
+        ("document text paper receipt book", "документы документ текст чеки книги"),
+        ("computer laptop phone electronics", "компьютер ноутбук телефон техника"),
+        ("train railway", "поезд поезда"),
+        ("airplane aircraft airport", "самолет самолеты аэропорт"),
+        ("person people human portrait selfie", "человек люди портрет селфи"),
+        ("cat kitten", "кошки кошка кот коты котенок животные"),
+        ("dog puppy", "собаки собака пес щенок животные")
+    ]
+    static func normalize(_ s: String) -> String {
+        s.lowercased().replacingOccurrences(of: "ё", with: "е")
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+    }
+    static func keywords(_ tags: [String], _ bits: Int) -> String {
+        var words = normalize(tags.joined(separator: " "))
+        if bits & 3 != 0 { words += " people лицо лица" }
+        if bits & 4 != 0 { words += " cat" }
+        if bits & 8 != 0 { words += " dog" }
+        let tokens = Set(words.split(separator: " "))
+        for (en,ru) in dictionary where en.split(separator: " ").contains(where: { tokens.contains($0) }) {
+            words += " " + ru
         }
+        return words
+    }
+}
+
+@MainActor final class ScannerStore: ObservableObject {
+    static let shared = ScannerStore()
+    @Published var entries = [String: Finding]()
+    @Published var running = false
+    @Published var count = 0
+    @Published var total = 0
+    @Published var missed = 0
+    @Published var paused = false
+    private var worker: Task<Void,Never>?
+    private var ticket: UIBackgroundTaskIdentifier = .invalid
+    private var continuous: BGTask?
+    private var registered = false
+    private let identifier = "com.ramslolx.razswipe.scan"
+    private var generation = UUID()
+    private static let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("vision05.json")
+    private init() {
+        if let data = try? Data(contentsOf: Self.file),
+           let saved = try? JSONDecoder().decode([String: Finding].self, from: data) { entries = saved }
+        if #available(iOS 26.0, *) {
+            registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
+                Task { @MainActor in
+                    guard self.running, let job = task as? BGContinuedProcessingTask else {
+                        task.setTaskCompleted(success: false)
+                        return
+                    }
+                    self.continuous = job
+                    job.progress.totalUnitCount = Int64(max(1,self.total))
+                    job.progress.completedUnitCount = Int64(self.count)
+                    job.expirationHandler = { Task { @MainActor in self.stop() } }
+                    self.endTicket()
+                }
+            }
+        }
+    }
+    func endTicket() {
+        if ticket != .invalid { UIApplication.shared.endBackgroundTask(ticket); ticket = .invalid }
+    }
+    func background() {
+        guard running, continuous == nil, ticket == .invalid else { return }
+        ticket = UIApplication.shared.beginBackgroundTask(withName: "RazSwipe Vision") {
+            Task { @MainActor in
+                if self.continuous == nil && UIApplication.shared.applicationState != .active { self.stop() }
+                self.endTicket()
+            }
+        }
+    }
+    func finish(_ success: Bool) {
+        continuous?.setTaskCompleted(success: success)
+        continuous = nil
+        endTicket()
+        running = false
+        worker = nil
+    }
+    func stop() {
+        generation = UUID()
+        worker?.cancel()
+        paused = true
+        finish(false)
+    }
+    func start(_ assets: [PHAsset]) {
+        guard !running, !assets.isEmpty else { return }
+        let token = UUID()
+        generation = token
+        paused = false
+        total = assets.count
+        missed = 0
+        let todo = assets.filter { entries[$0.localIdentifier]?.modified != ($0.modificationDate?.timeIntervalSince1970 ?? 0) }
+        count = total - todo.count
+        guard !todo.isEmpty else { return }
+        running = true
+        if #available(iOS 26.0, *), registered {
+            let req = BGContinuedProcessingTaskRequest(identifier: identifier, title: "RazSwipe", subtitle: "Поиск объектов")
+            req.strategy = .fail
+            try? BGTaskScheduler.shared.submit(req)
+        }
+        let url = Self.file
+        let initial = entries
+        worker = Task.detached(priority: .utility) { [weak self] in
+            var data = initial
+            var skipped = 0
+            var last = Date()
+            var saved = Date()
+            for (i,asset) in todo.enumerated() {
+                if Task.isCancelled { return }
+                if let result = autoreleasepool(invoking: { Subject.classify(asset) }) {
+                    data[asset.localIdentifier] = result
+                } else { skipped += 1 }
+                let final = i+1 == todo.count
+                if final || Date().timeIntervalSince(last) > 1 {
+                    guard !Task.isCancelled else { return }
+                    await self?.publish(data, token, todo.count-i-1, skipped)
+                    last = Date()
+                }
+                if final || Date().timeIntervalSince(saved) > 8 {
+                    if !Task.isCancelled, let blob = try? JSONEncoder().encode(data) {
+                        try? blob.write(to: url, options: .atomic)
+                    }
+                    saved = Date()
+                }
+            }
+            await self?.completed(token)
+        }
+    }
+    func publish(_ data: [String:Finding], _ token: UUID, _ left: Int, _ unavailable: Int) {
+        guard generation == token else { return }
+        entries = data
+        count = total - left
+        missed = unavailable
+        if #available(iOS 26.0, *), let job = continuous as? BGContinuedProcessingTask {
+            job.progress.completedUnitCount = Int64(count)
+        }
+    }
+    func completed(_ token: UUID) {
+        if generation == token { finish(true) }
+    }
+}
+
+struct ContactChooser: UIViewControllerRepresentable {
+    let select: (String) -> Void
+    class Delegate: NSObject, CNContactPickerDelegate {
+        let select: (String) -> Void
+        init(_ select: @escaping (String) -> Void) { self.select = select }
+        func contactPicker(_ picker: CNContactPickerViewController, didSelect contact: CNContact) {
+            select(CNContactFormatter.string(from: contact, style: .fullName) ?? contact.organizationName)
+        }
+    }
+    func makeCoordinator() -> Delegate { Delegate(select) }
+    func makeUIViewController(context: Context) -> CNContactPickerViewController {
+        let picker = CNContactPickerViewController()
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: CNContactPickerViewController, context: Context) {}
+}
+
+final class Preferences: ObservableObject {
+    static let sections = ["Случайно","Ранее искали","Даты","Альбомы","Типы медиа","Люди и животные"]
+    @Published var order = UserDefaults.standard.dictionary(forKey: "orders05") as? [String:[String]] ?? [:] {
+        didSet { UserDefaults.standard.set(order, forKey: "orders05") }
+    }
+    @Published var hidden = Set(UserDefaults.standard.stringArray(forKey: "hidden05") ?? []) {
+        didSet { UserDefaults.standard.set(Array(hidden),forKey: "hidden05") }
+    }
+    @Published var recent = UserDefaults.standard.stringArray(forKey: "recent05") ?? [] {
+        didSet { UserDefaults.standard.set(recent,forKey: "recent05") }
+    }
+    @Published var names = UserDefaults.standard.dictionary(forKey: "names05") as? [String:String] ?? [:] {
+        didSet { UserDefaults.standard.set(names,forKey: "names05") }
+    }
+    func sorted(_ section: String, _ keys: [String]) -> [String] {
+        let all = Set(keys)
+        let saved = (order[section] ?? []).filter { all.contains($0) }
+        let prior = Set(saved)
+        return saved + keys.filter { !prior.contains($0) }
+    }
+    func decks(_ section: String, _ items: [Deck]) -> [Deck] {
+        let lookup = Dictionary(items.map { ($0.key,$0) }, uniquingKeysWith: { first,_ in first })
+        return sorted(section,items.map(\.key)).filter { !hidden.contains($0) }.compactMap { lookup[$0] }
+    }
+}
+
+struct LayoutEditor: View {
+    @ObservedObject var prefs: Preferences
+    let title: String
+    let keys: [String]
+    let labels: [String:String]
+    var body: some View {
+        let list = prefs.sorted(title,keys)
+        Section(title) {
+            ForEach(list, id: \.self) { key in
+                Button {
+                    if !prefs.hidden.insert(key).inserted { prefs.hidden.remove(key) }
+                } label: {
+                    HStack {
+                        Image(systemName: prefs.hidden.contains(key) ? "eye.slash" : "eye")
+                        Text(labels[key] ?? key).foregroundStyle(.primary)
+                    }
+                }.buttonStyle(.borderless)
+            }.onMove { offsets, target in
+                var changed = list
+                changed.move(fromOffsets: offsets, toOffset: target)
+                prefs.order[title] = changed
+            }
+        }
+    }
+}
+
+struct PressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) var reduce
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.scaleEffect(configuration.isPressed && !reduce ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.84 : 1)
+            .animation(.spring(response: 0.24, dampingFraction: 0.8), value: configuration.isPressed)
     }
 }
 struct LibraryIndex {
@@ -268,6 +452,216 @@ struct LibraryIndex {
 }
 
 struct Home: View {
+    @StateObject private var prefs = Preferences()
+    @ObservedObject private var scan = ScannerStore.shared
+    @Environment(\.accessibilityReduceMotion) var reduce
+    @State private var input = ""
+    @State private var query = ""
+    @State private var results = [Deck]()
+    @State private var people = [Deck]()
+    @State private var picking = false
+    @State private var selectedAlbum = ""
+    @State private var showRecent = true
+    @State private var homeTab = 0
+    @FocusState private var typing: Bool
+    var names: [Deck] {
+        index.tiles.compactMap { tile in
+            guard let name = prefs.names[tile.key] else { return nil }
+            var copy = tile
+            copy.title = name
+            copy.key = "n" + tile.key
+            return copy
+        }
+    }
+    var animation: Animation? { reduce ? nil : .spring(response: 0.35, dampingFraction: 0.87) }
+    func refreshResults() {
+        let terms = Array(Set(prefs.recent + (query.isEmpty ? [] : [query])))
+        let source = photos
+        let catalog = index
+        let map = scan.entries
+        let names = prefs.names
+        let token = UUID()
+        searchID = token
+        let subjects = showSubjects
+        guard !terms.isEmpty || subjects else { results = []; return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let albumWords = Dictionary(uniqueKeysWithValues: catalog.albums.map { album in
+                (album.localIdentifier, Vocabulary.normalize((album.localizedTitle ?? "") + " " + (names["a"+album.localIdentifier] ?? "")))
+            })
+            var hits = [String:[PHAsset]]()
+            let tokens = terms.map { ($0,Vocabulary.normalize($0).split(separator: " ").map(String.init)) }
+            var sets = [Int:[PHAsset]]()
+            for item in source {
+                let id = item.localIdentifier
+                let entry = map[id]
+                if subjects {
+                    for subject in Subject.allCases where (entry?.mask ?? 0) & subject.rawValue != 0 {
+                        sets[subject.rawValue, default: []].append(item)
+                    }
+                }
+                if terms.isEmpty { continue }
+                var words = entry?.words ?? ""
+                if item.isFavorite { words += " избранное" }
+                words += " " + (catalog.types[id]?.title.lowercased() ?? "")
+                for album in catalog.membership[id] ?? [] { words += " " + (albumWords[album] ?? "") }
+                for (term,parts) in tokens where !parts.isEmpty && parts.allSatisfy({ words.contains($0) }) {
+                    hits[term,default:[]].append(item)
+                }
+            }
+            let found = terms.map { catalog.history.make("q"+$0, $0, hits[$0] ?? []) }
+            let classified = Subject.allCases.map { catalog.history.make($0.key,$0.title,sets[$0.rawValue] ?? []) }.filter { $0.total > 0 }
+            DispatchQueue.main.async {
+                guard token == searchID else { return }
+                results = found
+                people = classified
+            }
+        }
+    }
+    @State private var searchID = UUID()
+
+    func search() {
+        typing = false
+        let term = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        query = Vocabulary.normalize(term).isEmpty ? "" : term
+        if !query.isEmpty { scan.start(photos) }
+        refreshResults()
+    }
+    func open(_ item: Deck) {
+        guard !item.photos.isEmpty else { return }
+        if item.key.hasPrefix("q") {
+            prefs.recent = [item.title] + prefs.recent.filter { Vocabulary.normalize($0) != Vocabulary.normalize(item.title) }
+            input = ""
+            query = ""
+            showRecent = true
+        }
+        typing = false
+        deck = item
+    }
+    var searchBox: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Машины, город, имя…", text: $input)
+                    .focused($typing).submitLabel(.search).onSubmit { search() }
+                    .onChange(of: input) { text in if text != query { query = "" } }
+                if !input.isEmpty {
+                    Button { input = ""; query = ""; typing = false } label: { Image(systemName: "xmark.circle.fill") }
+                    Button { search() } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
+                }
+            }.padding(13).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 17))
+            if !query.isEmpty, let item = results.first(where: { $0.title == query }) {
+                if item.total > 0 {
+                    Button { open(item) } label: { Tile(group: item, wide: true) }
+                        .buttonStyle(PressStyle()).disabled(item.photos.isEmpty)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                } else { Text(scan.running ? "Ищу совпадения…" : "Совпадений нет").foregroundStyle(.secondary) }
+            }
+            if scan.running || scan.paused || scan.missed > 0 {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(scan.running ? "Распознавание · \(scan.count) из \(scan.total)" : scan.paused ? "Поиск приостановлен" : "Нет миниатюр · \(scan.missed)").font(.caption)
+                        ProgressView(value: Double(scan.count), total: Double(max(1,scan.total)))
+                    }
+                    Button(scan.running ? "Пауза" : "Продолжить") {
+                        if scan.running { scan.stop() } else { scan.start(photos) }
+                    }.font(.caption.bold())
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        TabView(selection: $homeTab) {
+            mainPage.tabItem { Label("Главный экран",systemImage:"house.fill") }.tag(0)
+            settings.tabItem { Label("Настройки", systemImage:"gearshape.fill") }.tag(1)
+        }
+        .onAppear { reload() }
+        .onChange(of: phase) { value in
+            if value == .background { scan.background() }
+            if value == .active {
+                scan.endTicket()
+                if !scan.running && !scan.paused || PHPhotoLibrary.authorizationStatus(for: .readWrite) != status { reload() }
+            }
+        }
+        .onChange(of: scan.count) { _ in if deck == nil { refreshResults() } }
+        .onChange(of: scan.running) { _ in refreshResults() }
+        .onChange(of: showSubjects) { open in
+            if open { scan.start(photos); refreshResults() }
+        }
+        .onChange(of: prefs.recent) { _ in refreshResults() }
+        .onChange(of: prefs.names) { _ in refreshResults() }
+        .sheet(isPresented: $picking) {
+            ContactChooser { name in
+                if !name.isEmpty { prefs.names[selectedAlbum] = name }
+                picking = false
+            }
+        }
+        .alert("Сбросить историю просмотра?", isPresented: $reset) {
+            Button("Сбросить", role: .destructive) {
+                History.removed = [:]
+                UserDefaults.standard.removeObject(forKey: "seen")
+                reload()
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { Text("Медиатека не изменится.") }
+    }
+
+    func editor(_ name: String, _ groups: [Deck]) -> some View {
+        LayoutEditor(prefs: prefs, title: name, keys: groups.map(\.key),
+            labels: Dictionary(groups.map { ($0.key,$0.title) }, uniquingKeysWith: { first,_ in first }))
+    }
+    var settings: some View {
+        NavigationStack {
+            List {
+                Section {
+                    NavigationLink("Настроить главный экран") {
+                        List {
+                            Text("Нажмите глаз, чтобы скрыть блок. Перетащите за полоски для изменения порядка. Даты всегда идут от новых к старым.").font(.footnote).foregroundStyle(.secondary)
+                            LayoutEditor(prefs: prefs,title:"Разделы",keys:Preferences.sections,labels:[:])
+                            editor("Типы медиа",index.categories)
+                            editor("Альбомы",index.tiles)
+                            editor("Люди и животные",Subject.allCases.map { Deck(title:$0.title, photos:[],key:$0.key) } + names)
+                            Button("Вернуть исходный вид") { prefs.hidden = []; prefs.order = [:] }
+                        }.environment(\.editMode,.constant(.active)).navigationTitle("Главный экран")
+                    }
+                    NavigationLink("Имена в альбомах") { contacts }
+                    Button("Начать просмотр заново") { reset = true }
+                }
+                Section {
+                    Link(destination: URL(string: "https://t.me/ramslolx")!) {
+                        Label("Написать разработчику",systemImage:"paperplane.fill")
+                    }
+                    LabeledContent("Версия",value:"0.5")
+                }
+            }.navigationTitle("Настройки")
+        }
+    }
+    var contacts: some View {
+        List {
+            Text("Выберите альбом и укажите контакт. Все файлы альбома появятся под его именем. Имена из «Людей» Apple автоматически не импортируются.").font(.footnote)
+            ForEach(index.albums,id:\.localIdentifier) { album in
+                let key = "a"+album.localIdentifier
+                HStack {
+                    Button {
+                        selectedAlbum = key
+                        picking = true
+                    } label: {
+                        VStack(alignment:.leading) {
+                            Text(album.localizedTitle ?? "Альбом")
+                            Text(prefs.names[key] ?? "Привязать контакт").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(.borderless)
+                    Spacer()
+                    if prefs.names[key] != nil {
+                        Button { prefs.names.removeValue(forKey:key) } label: { Image(systemName:"xmark.circle").symbolRenderingMode(.monochrome) }
+                            .buttonStyle(.borderless).accessibilityLabel("Убрать привязку")
+                    }
+                }
+            }
+            if index.albums.isEmpty { Text("Создайте альбом в «Фото» и добавьте в него снимки человека.") }
+        }.navigationTitle("Имена в альбомах")
+    }
+
     @State private var index = LibraryIndex()
     @State private var expanded = false
     @State private var showSubjects = false
@@ -288,6 +682,8 @@ struct Home: View {
         status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             loading = false
+            scan.stop()
+            results = []; people = []; searchID = UUID()
             photos = []
             months = []
             index = LibraryIndex()
@@ -313,6 +709,8 @@ struct Home: View {
                 photos = items
                 months = sections
                 loading = false
+                refreshResults()
+                if (showSubjects || !query.isEmpty || !prefs.recent.isEmpty) && !scan.paused { scan.start(items) }
             }
         }
     }
@@ -320,15 +718,15 @@ struct Home: View {
 
     func grid(_ decks: [Deck]) -> some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
-            ForEach(decks) { group in
-                Button { deck = group } label: {
+            ForEach(decks, id: \.key) { group in
+                Button { open(group) } label: {
                     Tile(group: group, wide: false).contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(group.photos.isEmpty)
+                }.buttonStyle(PressStyle()).disabled(group.photos.isEmpty)
             }
         }
     }
 
-    var body: some View {
+    var mainPage: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -346,58 +744,62 @@ struct Home: View {
                             }
                         }
                         if status == .limited || status == .authorized {
+                            searchBox
                             library
                         }
                     }
-                    Text("RazSwipe  ·  0.4").font(.footnote).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity).padding(.vertical, 16)
+
                 }.padding()
             }
             .navigationTitle("RazSwipe")
             .toolbar { Button { reload() } label: { Label("Обновить", systemImage: "arrow.clockwise") }.disabled(loading) }
-            .alert("Сбросить историю просмотра?", isPresented: $reset) {
-                Button("Сбросить", role: .destructive) {
-                    History.removed = [:]
-                    UserDefaults.standard.removeObject(forKey: "seen")
-                    reload()
-                }
-                Button("Отмена", role: .cancel) {}
-            } message: { Text("Фото и альбомы не изменятся.") }
             .fullScreenCover(item: $deck, onDismiss: { reload() }) { Review(deck: $0, index: index) }
-        }.onAppear { reload() }
-        .onChange(of: phase) { if $0 == .active { reload() } }
+        }
     }
 
     @ViewBuilder var library: some View {
-        Button { deck = index.allMedia } label: {
-            Tile(group: index.allMedia, wide: true)
-        }.buttonStyle(.plain).disabled(index.allMedia.photos.isEmpty)
-        if index.allMedia.total == 0 { Text("Нет доступных материалов") }
-        panel("Даты", icon: "calendar", open: $expanded, groups: months)
-        panel("Альбомы", icon: "rectangle.stack", open: $showAlbums, groups: index.tiles)
-        Text("Типы медиа").font(.title2.bold())
-        grid(index.categories)
-        panel("Люди и животные", icon: "pawprint", open: $showSubjects, groups: [], subjects: true)
-        Button("Начать просмотр заново") { reset = true }.font(.subheadline)
+        ForEach(prefs.sorted("Разделы", Preferences.sections).filter { !prefs.hidden.contains($0) }, id:\.self) { part in
+            switch part {
+            case "Случайно":
+                Button { open(index.allMedia) } label: { Tile(group: index.allMedia, wide: true) }
+                    .buttonStyle(PressStyle()).disabled(index.allMedia.photos.isEmpty)
+            case "Ранее искали":
+                if !prefs.recent.isEmpty {
+                    panel(part, icon: "clock", open: $showRecent, groups: prefs.recent.compactMap { term in results.first { $0.title == term } })
+                }
+            case "Даты": panel(part, icon:"calendar",open:$expanded,groups:months)
+            case "Альбомы": panel(part,icon:"rectangle.stack",open:$showAlbums,groups:prefs.decks(part,index.tiles))
+            case "Типы медиа":
+                Text(part).font(.title2.bold())
+                grid(prefs.decks(part,index.categories))
+            default: panel(part,icon:"pawprint",open:$showSubjects,groups:prefs.decks(part,people+names),subjects:true)
+            }
+        }
     }
-
     func panel(_ title: String, icon: String, open: Binding<Bool>, groups: [Deck], subjects: Bool = false) -> some View {
         VStack(spacing: 10) {
-            Button { open.wrappedValue.toggle() } label: {
-                HStack {
-                    Label(title, systemImage: icon).font(.headline)
-                    Spacer()
-                    if !subjects { Text("\(groups.count)").foregroundStyle(.secondary) }
-                    Image(systemName: open.wrappedValue ? "chevron.up" : "chevron.down")
-                }.padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).contentShape(Rectangle()).zIndex(2)
+            HStack {
+                Button { withAnimation(animation) { open.wrappedValue.toggle() } } label: {
+                    HStack {
+                        Label(title, systemImage: icon).font(.headline)
+                        Spacer()
+                        Text("\(groups.count)").foregroundStyle(.secondary)
+                        Image(systemName: "chevron.down").rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
+                    }.padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if title == "Ранее искали" {
+                    Button(role:.destructive) {
+                        if !prefs.recent.isEmpty { withAnimation(animation) { prefs.recent.removeFirst() } }
+                    } label: { Image(systemName:"trash").frame(width:40,height:44) }
+                    .accessibilityLabel("Убрать последний запрос")
+                }
+            }.zIndex(2)
             if open.wrappedValue {
-                if subjects {
-                    if deck == nil && phase == .active {
-                        SubjectPanel(assets: photos, history: index.history) { AnyView(grid($0)) }
-                    }
-                } else if groups.isEmpty { Text("Пока пусто").foregroundStyle(.secondary) }
-                else { grid(groups) }
+                VStack {
+                    if groups.isEmpty { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
+                    else { grid(groups) }
+                    if subjects { Text("Для поиска по имени привяжите контакт в настройках.").font(.caption).foregroundStyle(.secondary) }
+                }.transition(.opacity.combined(with: .scale(scale:0.97,anchor:.top)))
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
     }
@@ -597,17 +999,26 @@ struct Review: View {
         busy = true
         let pairs = Array(zip(queue, choices))
         let trash = pairs.filter { $0.1.pick == .trash }.map { $0.0 }
-        let labels = UserDefaults.standard.dictionary(forKey: "subjects04") as? [String: Int] ?? [:]
+        let labels = ScannerStore.shared.entries
         var removed = History.removed
         for item in trash {
             let id = item.localIdentifier
             var keys = ["all", History.month(item), "k\((index.types[id] ?? .photo).rawValue)"]
             if item.isFavorite { keys.append("fav") }
             for album in index.membership[id] ?? [] { keys.append("a" + album) }
-            for subject in Subject.allCases where (labels[id] ?? 0) & subject.rawValue != 0 { keys.append(subject.key) }
+            for subject in Subject.allCases where (labels[id]?.mask ?? 0) & subject.rawValue != 0 { keys.append(subject.key) }
+            if deck.key.hasPrefix("q") { keys.append(deck.key) }
             removed[id] = keys
         }
         let stars = pairs.filter { $0.1.pick == .star && !$0.0.isFavorite }.map { $0.0 }
+        if pairs.contains(where: { pair in
+            guard let album = pair.1.target else { return false }
+            return !album.canPerform(.addContent)
+        }) {
+            busy = false
+            error = "Альбом недоступен. Вернитесь к просмотру и отмените выбор."
+            return
+        }
         let existing = Dictionary(grouping: pairs.filter { $0.1.target != nil }) { $0.1.target!.localIdentifier }
         let fresh = Dictionary(grouping: pairs.filter { $0.1.newName != nil }) { $0.1.newName! }
         Task { @MainActor in
