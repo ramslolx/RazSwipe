@@ -37,6 +37,7 @@ jobs:
           sed -n '/^struct Deck:/,/^struct Ring:/p' RazSwipe.swift | sed '$d' >> ProgressTest.swift
           sed -n '/^struct NamedGroup:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^struct FaceClusters {/,/^}/p; /^final class FaceCache:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
+          sed -n '/^enum TogetherMatcher {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum CropMath {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum Vocabulary {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           cat >> ProgressTest.swift <<'SWIFT'
@@ -51,6 +52,12 @@ jobs:
           precondition(g.selected == ["c"])
           g.hidden.insert("c")
           precondition(g.selected.isEmpty)
+          precondition(!TogetherMatcher.accepts([[0],[0]],2))
+          precondition(TogetherMatcher.accepts([[0,1],[0]],2))
+          precondition(!TogetherMatcher.accepts([[1],[]],2))
+          precondition(TogetherMatcher.accepts([[0,2],[0,1],[1]],4))
+          precondition(!TogetherMatcher.accepts([[0,1],[0,1],[0,1]],4))
+          precondition(!TogetherMatcher.accepts([[0],[1],[2]],2))
           var faceA = [Float](repeating:0,count:128)
           var faceB = faceA
           faceA[0] = 1
@@ -144,9 +151,9 @@ jobs:
           test -s Payload/RazSwipe.app/detect.onnx
           if otool -L Payload/RazSwipe.app/RazSwipe | grep -q opencv2.framework; then exit 1; fi
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 1.beta4
+      - name: Publish RazSwipe 1.beta5
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v1.beta4 >/dev/null 2>&1; then exit 0; fi
-          gh release create v1.beta4 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta4" --notes "iPhone · iOS 16+. Общая база лиц, Core ML, неназванные люди и фоновая обработка на зарядке. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v1.beta5 >/dev/null 2>&1; then exit 0; fi
+          gh release create v1.beta5 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta5" --notes "iPhone · iOS 16+. Закреплённая панель выбора, общие снимки людей, сохранение позиции, Вся медиатека. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
