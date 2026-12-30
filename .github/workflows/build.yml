@@ -28,6 +28,7 @@ jobs:
           enum Kind { case photo }
           SWIFT
           sed -n '/^struct Deck:/,/^struct Ring:/p' RazSwipe.swift | sed '$d' >> ProgressTest.swift
+          sed -n '/^struct NamedGroup:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum CropMath {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum Vocabulary {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           cat >> ProgressTest.swift <<'SWIFT'
@@ -35,6 +36,13 @@ jobs:
           precondition(Vocabulary.keywords(["city"],0).contains("город"))
           precondition(Vocabulary.normalize("  АРТЁМ  ") == "артем")
           precondition(Vocabulary.keywords([],8).contains("собаки"))
+          var g = NamedGroup(name:"test",pet:false)
+          g.scores = ["a":0.51,"b":0.54,"c":0.70]
+          precondition(g.selected == ["c","b"])
+          g.strict = true
+          precondition(g.selected == ["c"])
+          g.hidden.insert("c")
+          precondition(g.selected.isEmpty)
           let legacy = Vocabulary.cleaned("bus " + Vocabulary.dictionary[0].1)
           precondition(legacy.contains("автобус") && !legacy.contains("такси") && !legacy.contains("машины"))
           precondition(!Vocabulary.keywords(["sky"],0).contains("закат"))
@@ -103,4 +111,13 @@ jobs:
       - name: Verify iPhone binary
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
+          test -s Payload/RazSwipe.app/face.onnx
+          test -s Payload/RazSwipe.app/detect.onnx
+          if otool -L Payload/RazSwipe.app/RazSwipe | grep -q opencv2.framework; then exit 1; fi
           shasum -a 256 RazSwipe.ipa > SHA256.txt
+      - name: Publish RazSwipe 1.beta3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v1.beta3 >/dev/null 2>&1; then exit 0; fi
+          gh release create v1.beta3 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta3" --notes "iPhone · iOS 16+. Локальные альбомы SFace для людей, ручные подборки питомцев, короткая тренировка и поиск по имени. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
