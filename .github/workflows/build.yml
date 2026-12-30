@@ -49,15 +49,13 @@ jobs:
           precondition(History([a,b,PHAsset(localIdentifier:"c")]).missing.isEmpty)
           SWIFT
           echo 'import SQLite3' >> ProgressTest.swift
-          sed -n '/^struct FaceRules:/,/^}/p; /^struct Finding:/,/^}/p; /^final class ScanDB {/,/^}/p; /^enum Subject:/,/static func classify/p' RazSwipe.swift | sed 's/    static func classify.*/}/' >> ProgressTest.swift
+          sed -n '/^struct Finding:/,/^}/p; /^final class ScanDB {/,/^}/p; /^enum Subject:/,/static func classify/p' RazSwipe.swift | sed 's/    static func classify.*/}/' >> ProgressTest.swift
           sed -n '/^final class IncrementalSearch {/,/^}/p' RazSwipe.swift | sed '/    func reset(/,/^    }/d' >> ProgressTest.swift
           cat >> ProgressTest.swift <<'SWIFT'
-          var faceRules = FaceRules()
-          faceRules.merged["b"] = "a"
-          let portrait = Finding(faces:"a,b",mask:1,words:"",modified:1)
-          precondition(faceRules.keys(portrait) == ["a"])
-          faceRules.removed.insert("a")
-          precondition(faceRules.keys(portrait).isEmpty)
+          precondition(Subject.allCases.count == 4)
+          let partial = Finding(mask:16|4,words:"кошки",modified:1)
+          precondition(Subject.allCases.filter { partial.mask & $0.rawValue != 0 }.map { $0.rawValue } == [4])
+          precondition(160*3600 == 576000)
           precondition(4007 - 2275 == 1732)
           let engine = IncrementalSearch()
           engine.terms = [("машины",["машины"])]
@@ -85,9 +83,9 @@ jobs:
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 0.8
+      - name: Publish RazSwipe 0.8.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.8 >/dev/null 2>&1; then exit 0; fi
-          gh release create v0.8 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.8" --notes "iPhone · iOS 16+. Управление группами лиц с главного экрана, повтор фоновых запросов и расширенная диагностика. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v0.8.1 >/dev/null 2>&1; then exit 0; fi
+          gh release create v0.8.1 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.8.1" --notes "iPhone · iOS 16+. Четыре категории, размер миниатюр, возврат к сетке и напоминание через 160 часов. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
