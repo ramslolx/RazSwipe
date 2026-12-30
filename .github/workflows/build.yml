@@ -85,9 +85,9 @@ jobs:
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 0.7
+      - name: Publish RazSwipe 0.8
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.7 >/dev/null 2>&1; then exit 0; fi
-          gh release create v0.7 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.7" --notes "iPhone · iOS 16+. Обзор по 10 миниатюр, форматы просмотра, предзагрузка, статистика, группы лиц и обработка ошибок Vision. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v0.8 >/dev/null 2>&1; then exit 0; fi
+          gh release create v0.8 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 0.8" --notes "iPhone · iOS 16+. Управление группами лиц с главного экрана, повтор фоновых запросов и расширенная диагностика. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
