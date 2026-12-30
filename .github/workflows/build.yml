@@ -10,7 +10,7 @@ jobs:
   build:
     if: github.event.repository.private == false && github.ref == 'refs/heads/main'
     runs-on: macos-26-intel
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,7 +44,7 @@ jobs:
           precondition(History([a,b,PHAsset(localIdentifier:"c")]).missing.isEmpty)
           SWIFT
           swift ProgressTest.swift
-      - run: bash build.sh
+      - run: bash -x build.sh
       - name: Verify iPhone binary
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
