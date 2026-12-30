@@ -261,7 +261,7 @@ enum Subject: Int, CaseIterable {
             let lines = (text.results ?? []).prefix(14).compactMap { $0.topCandidates(1).first?.string }
             words += " " + Vocabulary.normalize(String(lines.joined(separator:" ").prefix(480)))
         }
-        return Finding(mask: background ? mask | 16 : mask, words: words, modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
+        return Finding(mask: background ? mask | 16 : mask, words: "v2 " + words, modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
     }
 }
 
@@ -299,16 +299,63 @@ enum Vocabulary {
         s.lowercased().replacingOccurrences(of: "ё", with: "е")
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
     }
-    static func keywords(_ tags: [String], _ bits: Int) -> String {
-        var words = normalize(tags.joined(separator: " "))
+    static let map: [String:String] = {
+        var table = [String:String]()
+        func add(_ key:String,_ values:String) {
+            for word in key.split(separator:" ") { table[String(word)] = values }
+        }
+        add("car automobile sedan suv motorcar","машина машины машин автомобиль автомобили авто транспорт")
+        add("vehicle transport","транспорт")
+        add("truck lorry","грузовик грузовики транспорт")
+        add("bus","автобус автобусы транспорт")
+        add("taxi cab","такси транспорт машина машины")
+        add("city cityscape urban downtown skyline town","город города городской")
+        add("street road","улица улицы дорога дороги")
+        add("building architecture skyscraper","здание здания архитектура")
+        add("sea ocean","море океан")
+        add("beach coastline shore seaside","пляж берег")
+        add("lake","озеро вода"); add("water","вода"); add("river","река вода")
+        add("waterfall","водопад вода")
+        add("forest woods","лес природа"); add("tree trees","дерево деревья природа")
+        add("landscape outdoors nature","природа пейзаж"); add("mountain mountains","горы гора природа")
+        add("park","парк"); add("flower blossom flowers","цветы цветок"); add("plant","растение растения")
+        add("food meal dish fruit pizza cake dessert","еда продукты блюда")
+        add("restaurant","ресторан"); add("sky","небо"); add("cloud clouds","облака")
+        add("sunset","закат"); add("sunrise","рассвет"); add("snow","снег зима")
+        add("ice","лед"); add("winter","зима"); add("bicycle bike","велосипед")
+        add("motorcycle","мотоцикл"); add("bird","птица птицы")
+        add("document paper","документы документ"); add("text","текст"); add("receipt","чек чеки")
+        add("book","книга книги"); add("computer laptop","компьютер ноутбук")
+        add("phone cellphone smartphone","телефон"); add("train","поезд поезда")
+        add("airplane aircraft","самолет самолеты"); add("airport","аэропорт")
+        add("people person human","человек люди"); add("portrait","портрет"); add("selfie","селфи")
+        add("cat kitten feline","кошки кошка кот коты котенок животные")
+        add("dog puppy canine","собаки собака пес щенок животные")
+        add("horse","лошадь лошади"); add("fish","рыба рыбы"); add("boat ship","лодка корабль")
+        add("screen screenshot","скриншот скриншоты"); add("pizza","пицца еда")
+        add("guitar","гитара"); add("concert","концерт"); add("stadium","стадион")
+        return table
+    }()
+    static func keywords(_ tags:[String],_ bits:Int) -> String {
+        var words = normalize(tags.joined(separator:" "))
         if bits & 3 != 0 { words += " people лицо лица" }
         if bits & 4 != 0 { words += " cat" }
         if bits & 8 != 0 { words += " dog" }
-        let tokens = Set(words.split(separator: " "))
-        for (en,ru) in dictionary where en.split(separator: " ").contains(where: { tokens.contains($0) }) {
-            words += " " + ru
+        let extra = Set(words.split(separator:" ").compactMap { map[String($0)] })
+        return words + " " + extra.sorted().joined(separator:" ")
+    }
+    static func cleaned(_ raw:String) -> String {
+        if raw.hasPrefix("v2 ") { return String(raw.dropFirst(3)) }
+        if !raw.contains(" ") { return raw }
+        var rest = raw
+        var changed = false
+        for (_,legacy) in dictionary {
+            if let range = rest.range(of:" "+legacy,options:.literal) { rest.removeSubrange(range); changed = true }
         }
-        return words
+        guard changed else { return raw }
+        let parts = rest.split(separator:" ")
+        let tags = parts.prefix { $0.allSatisfy { $0.isASCII } || $0 == "лицо" || $0 == "лица" }
+        return keywords(tags.map(String.init),0) + " " + parts.dropFirst(tags.count).joined(separator:" ")
     }
 }
 
@@ -363,6 +410,7 @@ final class ScanDB {
 
 final class IncrementalSearch {
     let queue = DispatchQueue(label:"RazSwipe.results",qos:.userInitiated)
+    var cache = [String:(String,String)]()
     var hits = [String:IndexSet]()
     var subjects = [Int:IndexSet]()
     var positions = [String:Int]()
@@ -385,6 +433,14 @@ final class IncrementalSearch {
             var words = item.isFavorite ? " избранное " : " "
             words += catalog.types[id]?.title.lowercased() ?? ""
             for album in catalog.membership[id] ?? [] { words += " " + (albums[album] ?? "") }
+            if catalog.types[id] == .screenshot { words += " скриншот снимок экрана" }
+            if item.mediaSubtypes.contains(.photoLive) { words += " live живое" }
+            if let date = item.creationDate {
+                let c = Calendar.current.dateComponents([.year,.month],from:date)
+                if let year = c.year, let month = c.month, (1...12).contains(month) {
+                    words += " " + String(year) + " " + ["январь","февраль","март","апрель","май","июнь","июль","август","сентябрь","октябрь","ноябрь","декабрь"][month-1]
+                }
+            }
             base[id] = words
         }
     }
@@ -394,9 +450,12 @@ final class IncrementalSearch {
             if (entry?.mask ?? 0) & subject.rawValue != 0 { subjects[subject.rawValue,default:IndexSet()].insert(i) }
             else { subjects[subject.rawValue]?.remove(i) }
         }
-        let words = (entry?.words ?? "") + (base[id] ?? "")
+        guard !terms.isEmpty else { return }
+        let raw = entry?.words ?? ""
+        if cache[id]?.0 != raw { cache[id] = (raw,Vocabulary.cleaned(raw)) }
+        let words = " " + (cache[id]?.1 ?? "") + " " + (base[id] ?? "") + " "
         for (term,parts) in terms {
-            if !parts.isEmpty && parts.allSatisfy({ words.contains($0) }) { hits[term,default:IndexSet()].insert(i) }
+            if !parts.isEmpty && parts.allSatisfy({ words.contains(" " + $0 + " ") }) { hits[term,default:IndexSet()].insert(i) }
             else { hits[term]?.remove(i) }
         }
     }
@@ -631,7 +690,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-1.beta1-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-1.beta2-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -640,7 +699,7 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 1.beta1 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 1.beta2 iOS \(UIDevice.current.systemVersion)")
             write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
             write("scan registered=\(scan.registrationOK) granted=\(scan.systemTask) running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
@@ -826,430 +885,6 @@ final class Feed: ObservableObject {
     let stream = PassthroughSubject<Deck,Never>()
     func send(_ value: Deck) { stream.send(value) }
 }
-struct SwipeTutorial: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var page = 0
-    @State private var demo = false
-    @State private var drag = CGSize.zero
-    @State private var feedback = ""
-    private let steps: [(String,String,String,Pick?,CGSize)] = [
-        ("Откройте блок","Выберите дату, альбом или случайную подборку. Коснитесь миниатюры, чтобы начать с неё. Размер сетки меняется в настройках.","square.grid.3x3.fill",nil,.zero),
-        ("Влево · В корзину","Потяните карточку влево. Файл пока только отмечен для удаления.","arrow.left",.trash,CGSize(width:-92,height:0)),
-        ("Вправо · Оставить","Смахните вправо, чтобы сохранить файл как есть и отметить его просмотренным.","arrow.right",.keep,CGSize(width:92,height:0)),
-        ("Вверх · В избранное","Смахните вверх, чтобы отметить любимый кадр.","arrow.up",.star,CGSize(width:0,height:-84)),
-        ("Вниз · В альбом","Смахните вниз. В галерее появится выбор альбома. Здесь можно просто потренироваться.","arrow.down",.album,CGSize(width:0,height:84)),
-        ("Видео и Live Photo","Перематывайте видео ползунком. Звук переключается кнопкой динамика. Удерживайте Live Photo для воспроизведения.","livephoto",nil,.zero),
-        ("Завершите просмотр","Нажмите «Выйти», чтобы применить решения и вернуться к миниатюрам. Проверьте запрос iOS на удаление. Ещё одно нажатие вернёт на главный экран.","checkmark.circle.fill",nil,.zero),
-        ("Поиск по словам","Введите запрос, например «машины». Результаты пополняются по мере сканирования. Для уточнения меток оставьте приложение открытым. После разблокировки вернитесь в RazSwipe.","magnifyingglass",nil,.zero),
-        ("Если поиск остановился","В настройках включите запись ошибок. Повторите проблему, вернитесь в приложение и остановите запись. Сохраните журнал для разбора.","doc.text.magnifyingglass",nil,.zero)
-    ]
-    var body: some View {
-        let step = steps[page]
-        VStack(spacing:16) {
-            ProgressView(value:Double(page+1),total:Double(steps.count))
-            ScrollView {
-                VStack(spacing:14) {
-                    Text(step.0).font(.title2.bold())
-                    Text(step.1).multilineTextAlignment(.center)
-                    ZStack {
-                        RoundedRectangle(cornerRadius:24).fill(Color.secondary.opacity(0.08))
-                        if let pick = step.3 {
-                            Label(pick.rawValue,systemImage:pick.icon).foregroundStyle(pick.color).font(.headline)
-                        }
-                        VStack(spacing:8) {
-                            Image(systemName:step.3 == nil ? step.2 : "mountain.2.fill").font(.system(size:44))
-                            if step.3 != nil { Image(systemName:step.2).font(.title.bold()) }
-                        }
-                        .foregroundStyle(.white).frame(width:144,height:146)
-                        .background(LinearGradient(colors:[.indigo,.blue],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:22))
-                        .scaleEffect(demo && step.3 == nil ? 1.12 : 1)
-                        .offset(drag != .zero ? drag : (demo ? step.4 : .zero))
-                        .gesture(DragGesture().onChanged { v in
-                            if step.3 != nil { drag = v.translation }
-                        }.onEnded { v in
-                            guard let expected = step.3 else { return }
-                            let actual = Pick.direction(v.translation)
-                            feedback = Pick.progress(v.translation) < 1 ? "Потяните чуть дальше" : actual == expected ? "Верно! " + actual.rawValue : "Попробуйте ещё раз"
-                            withAnimation(.spring()) { drag = .zero }
-                        })
-                    }.frame(height:320).clipped()
-                    Text(feedback.isEmpty ? (step.3 == nil ? "" : "Попробуйте на карточке. Галерея не изменится.") : feedback).font(.callout).multilineTextAlignment(.center)
-                }
-            }
-            HStack {
-                Button("Назад") { page -= 1 }.disabled(page == 0)
-                Spacer()
-                Text("\(page+1) / \(steps.count)").monospacedDigit()
-                Spacer()
-                Button(page == steps.count-1 ? "Закрыть" : "Далее") {
-                    if page == steps.count-1 { dismiss() } else { page += 1 }
-                }.buttonStyle(.borderedProminent)
-            }
-        }.padding().navigationTitle("Инструкция").navigationBarTitleDisplayMode(.inline)
-        .task(id:page) {
-            feedback = ""; drag = .zero; demo = false
-            guard !reduced else { return }
-            while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds:1_100_000_000) } catch { return }
-                if drag == .zero && feedback.isEmpty { withAnimation(.easeInOut(duration:0.72)) { demo.toggle() } }
-            }
-        }
-    }
-}
-
-
-struct MatchScore: Codable {
-    let modified: Double
-    let distance: Float
-}
-struct PortraitSet: Codable, Identifiable {
-    var id = UUID()
-    var name: String
-    var animal: Bool
-    var examples = [String]()
-    var excluded = Set<String>()
-    var scores = [String:MatchScore]()
-    var signature = ""
-}
-@MainActor final class PortraitShelf: ObservableObject {
-    @Published var sets: [PortraitSet] = []
-    @Published var warning = false
-    private let file = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("portraitSets1.json")
-    init() {
-        guard FileManager.default.fileExists(atPath:file.path) else { return }
-        do { sets = try JSONDecoder().decode([PortraitSet].self,from:Data(contentsOf:file)) }
-        catch { warning = true; failure("profiles load",error) }
-    }
-    func save() {
-        do {
-            try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
-            try JSONEncoder().encode(sets).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-            warning = false
-        } catch { warning = true; failure("profiles save",error) }
-    }
-}
-enum Similarity {
-    static func prints(_ asset:PHAsset, animal:Bool, sample:Bool) -> [VNFeaturePrintObservation] {
-        guard let ui = ScanImage.read(asset,false) else { return [] }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let size = CGSize(width:ui.size.width*ui.scale,height:ui.size.height*ui.scale)
-        guard size.width > 0, size.height > 0,
-            let cg = UIGraphicsImageRenderer(size:size,format:format).image(actions:{ _ in
-                ui.draw(in:CGRect(origin:.zero,size:size))
-            }).cgImage else { return [] }
-        do {
-            let handler = VNImageRequestHandler(cgImage:cg,options:[:])
-            let boxes:[CGRect]
-            if animal {
-                let request = VNRecognizeAnimalsRequest()
-                try handler.perform([request])
-                boxes = (request.results ?? []).map(\.boundingBox)
-            } else {
-                let request = VNDetectFaceRectanglesRequest()
-                try handler.perform([request])
-                boxes = (request.results ?? []).map(\.boundingBox)
-            }
-            if sample && boxes.count != 1 { return [] }
-            var output = [VNFeaturePrintObservation]()
-            for box in boxes where box.width > 0 && box.height > 0 {
-                let rect = VNImageRectForNormalizedRect(CGRect(x:box.minX,y:1-box.maxY,width:box.width,height:box.height),cg.width,cg.height)
-                guard let crop = cg.cropping(to:rect.integral) else { continue }
-                let request = VNGenerateImageFeaturePrintRequest()
-                request.revision = VNGenerateImageFeaturePrintRequestRevision1
-                request.imageCropAndScaleOption = .scaleFit
-                try VNImageRequestHandler(cgImage:crop,options:[:]).perform([request])
-                if let p = request.results?.first { output.append(p) }
-            }
-            return output
-        } catch { failure("similarity vision",error); return [] }
-    }
-    static func distance(_ values:[VNFeaturePrintObservation],_ refs:[VNFeaturePrintObservation]) -> Float? {
-        var best = Float.infinity
-        for p in values {
-            for ref in refs {
-                var d:Float = 0
-                do { try p.computeDistance(&d,to:ref); best = min(d,best) }
-                catch { failure("similarity distance",error) }
-            }
-        }
-        return best.isFinite ? best : nil
-    }
-}
-
-struct PortraitTiles: View {
-    @StateObject private var shelf = PortraitShelf()
-    @State private var selected:UUID?
-    @State private var create = false
-    @State private var name = ""
-    let photos:[PHAsset]
-    let index:LibraryIndex
-    let feed:Feed
-    let reload:()->Void
-    func add(_ animal:Bool) {
-        let title = name.trimmingCharacters(in:.whitespacesAndNewlines)
-        let item = PortraitSet(name:title.isEmpty ? (animal ? "Питомец" : "Человек") : title,animal:animal)
-        shelf.sets.append(item)
-        shelf.save()
-        selected = item.id
-    }
-    var body: some View {
-        if shelf.warning { Text("Не удалось прочитать или сохранить подборки").foregroundStyle(.red) }
-        LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
-            ForEach(shelf.sets) { item in
-                Button { selected = item.id } label: {
-                    ZStack(alignment:.bottomLeading) {
-                        Color.indigo.opacity(0.35)
-                        if let first = item.examples.first, let photo = photos.first(where:{$0.localIdentifier == first}) {
-                            Cover(photo:photo).id(first)
-                        }
-                        Label(item.name,systemImage:item.animal ? "pawprint.fill" : "person.fill")
-                            .lineLimit(1).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(.ultraThinMaterial)
-                    }.aspectRatio(1,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:20))
-                }.buttonStyle(.plain)
-            }
-            Button { name = ""; create = true } label: {
-                ZStack {
-                    RoundedRectangle(cornerRadius:20).fill(Color.indigo.opacity(0.12))
-                    VStack { Image(systemName:"plus").font(.largeTitle); Text("Создать") }
-                }.aspectRatio(1,contentMode:.fit)
-            }.disabled(shelf.warning && shelf.sets.isEmpty)
-        }
-        .alert("Новая подборка",isPresented:$create) {
-            TextField("Имя",text:$name)
-            Button("Человек") { add(false) }
-            Button("Кошка или собака") { add(true) }
-            Button("Отмена",role:.cancel) {}
-        }
-        .sheet(isPresented:Binding(get:{selected != nil},set:{if !$0 { selected = nil }}),onDismiss:reload) {
-            if let i = shelf.sets.firstIndex(where:{$0.id == selected}) {
-                PortraitPage(item:shelf.sets[i],photos:photos,index:index,feed:feed) { value in
-                    guard let pos = shelf.sets.firstIndex(where:{$0.id == selected}) else { return }
-                    if let value { shelf.sets[pos] = value } else { shelf.sets.remove(at:pos); selected = nil }
-                    shelf.save()
-                }.id(shelf.sets[i].id)
-            }
-        }
-    }
-}
-
-struct PortraitPage: View {
-    @State var item: PortraitSet
-    let photos:[PHAsset]
-    let index:LibraryIndex
-    let feed:Feed
-    let save:(PortraitSet?)->Void
-    @Environment(\.dismiss) var dismiss
-    @Environment(\.scenePhase) var phase
-    @State private var found = false
-    @State private var picked = [PhotosPickerItem]()
-    @State private var matches = [PHAsset]()
-    @State private var status = ""
-    @State private var notice = ""
-    @State private var draft = ""
-    @State private var rename = false
-    @State private var deleting = false
-    @State private var removed = false
-    @State private var review:Deck?
-    @State private var run = UUID()
-    @State private var paused = false
-    @State private var seen = Set<String>()
-    @AppStorage("matchThreshold1") private var limit:Double = 15
-    @State private var lookup = [String:PHAsset]()
-    func refresh() {
-        let keys = item.scores.filter { pair in
-            Double(pair.value.distance) <= limit && !seen.contains(pair.key) && !item.excluded.contains(pair.key) && !item.examples.contains(pair.key)
-        }.sorted { $0.value.distance < $1.value.distance }
-        matches = keys.compactMap { lookup[$0.key] }
-    }
-    func changed() {
-        notice = ""
-        item.scores.removeAll()
-        matches.removeAll()
-        item.signature = ""
-        save(item)
-        paused = false
-        run = UUID()
-    }
-    @MainActor func search() async {
-        guard !removed, !paused, phase == .active, review == nil else { return }
-        if lookup.isEmpty {
-            lookup = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a})
-        }
-        seen = Set(UserDefaults.standard.stringArray(forKey:"seen") ?? [])
-        let samples = item.examples.compactMap { lookup[$0] }
-        let animal = item.animal
-        guard !samples.isEmpty else { status = "Добавьте образцы"; matches = []; return }
-        status = "Проверяю образцы…"
-        let references = await Task.detached(priority:.utility) { () -> [(String,[VNFeaturePrintObservation])] in
-            samples.map { a in
-                autoreleasepool { (a.localIdentifier,Similarity.prints(a,animal:animal,sample:true)) }
-            }
-        }.value
-        guard !Task.isCancelled else { return }
-        let refs = references.flatMap { $0.1 }
-        notice = refs.count < item.examples.count ? "Подходят \(refs.count) из \(item.examples.count). Используйте кадры с одним лицом или одним питомцем, доступные в «Фото»." : ""
-        guard !refs.isEmpty else { status = "Нет подходящих образцов"; matches = []; return }
-        let signature = references.filter { !$0.1.isEmpty }.map { pair in
-            pair.0 + String(lookup[pair.0]?.modificationDate?.timeIntervalSince1970 ?? 0)
-        }.joined(separator:"|")
-        if signature != item.signature { item.scores = [:]; item.signature = signature }
-        let samplesIDs = Set(item.examples)
-        let mask = animal ? 12 : 3
-        let db = ScannerStore.shared.entries
-        var candidates = [PHAsset]()
-        for a in photos {
-            let id = a.localIdentifier
-            if samplesIDs.contains(id) || seen.contains(id) || item.excluded.contains(id) { continue }
-            let modified = a.modificationDate?.timeIntervalSince1970 ?? 0
-            if item.scores[id]?.modified == modified { continue }
-            item.scores[id] = nil
-            if let prior = db[id], prior.modified == modified && prior.mask & mask == 0 { continue }
-            candidates.append(a)
-        }
-        refresh()
-        var skipped = 0
-        var last = Date()
-        trace("similarity start samples=\(refs.count) candidates=\(candidates.count)")
-        for (i,a) in candidates.enumerated() {
-            if Task.isCancelled { return }
-            let d = await Task.detached(priority:.utility) {
-                autoreleasepool { Similarity.distance(Similarity.prints(a,animal:animal,sample:false),refs) }
-            }.value
-            if Task.isCancelled { return }
-            if let d {
-                item.scores[a.localIdentifier] = MatchScore(modified:a.modificationDate?.timeIntervalSince1970 ?? 0,distance:d)
-            } else { skipped += 1 }
-            if i == 0 || Date().timeIntervalSince(last) > 1 {
-                status = "Сравнение · \(i+1) из \(candidates.count)"
-                refresh()
-                last = Date()
-            }
-            if i % 250 == 249 { save(item) }
-        }
-        refresh()
-        save(item)
-        status = skipped == 0 ? "Сравнение завершено" : "Без сравнения · \(skipped)"
-        trace("similarity complete skipped=\(skipped) results=\(matches.count)")
-    }
-    var samplesView: some View {
-        VStack {
-            Text("Добавьте несколько фото с одним лицом или одним питомцем. Первый кадр станет обложкой. Удаление образца не меняет медиатеку.").font(.footnote).foregroundStyle(.secondary)
-            PhotosPicker(selection:$picked,matching:.images,photoLibrary:.shared()) {
-                Label("Добавить фотографии",systemImage:"plus.circle.fill")
-            }.buttonStyle(.borderedProminent)
-            .onChange(of:picked) { values in
-                guard !values.isEmpty else { return }
-                var count = 0
-                for v in values {
-                    if let id = v.itemIdentifier, lookup[id] != nil, !item.examples.contains(id) {
-                        item.examples.append(id); count += 1
-                    }
-                }
-                picked = []
-                if count > 0 { changed() }
-                else { notice = "Фото уже добавлены или недоступны. Проверьте доступ к медиатеке." }
-            }
-            ScrollView {
-                LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3)) {
-                    ForEach(item.examples,id:\.self) { id in
-                        ZStack(alignment:.topTrailing) {
-                            Color.secondary.opacity(0.15)
-                            if let a = lookup[id] { Cover(photo:a) }
-                            Button { item.examples.removeAll { $0 == id }; changed() } label: {
-                                Image(systemName:"xmark.circle.fill").font(.title2).symbolRenderingMode(.palette).foregroundStyle(.white,.black.opacity(0.7)).padding(5)
-                            }.accessibilityLabel("Убрать образец")
-                        }.aspectRatio(1,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:12))
-                    }
-                }
-            }
-        }
-    }
-    var resultsView: some View {
-        VStack {
-            HStack {
-                Text("Строже").font(.caption)
-                Slider(value:$limit,in:5...30,step:1).onChange(of:limit) { _ in refresh() }
-                Text("Шире").font(.caption)
-            }
-            Text("Сначала самые похожие. Проверьте совпадения. Крестик скрывает кадр только в этой подборке.").font(.footnote).foregroundStyle(.secondary)
-            Button("Начать проверку · \(matches.count)") { open(0) }.buttonStyle(.borderedProminent).disabled(matches.isEmpty)
-            ScrollView {
-                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:3),count:4),spacing:3) {
-                    ForEach(matches,id:\.localIdentifier) { asset in
-                        ZStack(alignment:.topTrailing) {
-                            Button { if let i = matches.firstIndex(of:asset) { open(i) } } label: {
-                                Color.secondary.opacity(0.15).overlay(Cover(photo:asset)).aspectRatio(1,contentMode:.fit).clipped()
-                            }
-                            Button {
-                                item.excluded.insert(asset.localIdentifier)
-                                refresh(); save(item)
-                            } label: { Image(systemName:"xmark.circle.fill").font(.title3).foregroundStyle(.white,.black).padding(5) }.accessibilityLabel("Не совпадает")
-                        }
-                    }
-                }
-            }
-        }
-    }
-    func open(_ i:Int) {
-        guard matches.indices.contains(i) else { return }
-        let ordered = Array(matches[i...]) + Array(matches.prefix(i))
-        review = Deck(title:item.name,photos:ordered,key:"profile-"+item.id.uuidString)
-    }
-    var body: some View {
-        NavigationStack {
-            VStack {
-                Picker("Раздел",selection:$found) {
-                    Text("Ваши данные").tag(false)
-                    Text("Найденные данные").tag(true)
-                }.pickerStyle(.segmented)
-                HStack {
-                    Text(paused ? "На паузе" : status).font(.caption)
-                    Spacer()
-                    if !item.examples.isEmpty {
-                        Button(paused ? "Продолжить" : "Пауза") { paused.toggle(); run = UUID() }
-                        Button { paused = false; run = UUID() } label: { Image(systemName:"arrow.clockwise") }.accessibilityLabel("Повторить поиск")
-                    }
-                }
-                if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.orange) }
-                if found { resultsView } else { samplesView }
-            }.padding(.horizontal).navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement:.cancellationAction) { Button("Выйти") { dismiss() } }
-                ToolbarItem(placement:.primaryAction) {
-                    Menu {
-                        Button("Переименовать") { draft = item.name; rename = true }
-                        Button("Вернуть скрытые") { item.excluded = []; refresh(); save(item); run = UUID() }
-                        Button("Удалить подборку",role:.destructive) { deleting = true }
-                    } label: { Image(systemName:"ellipsis.circle") }
-                }
-            }
-            .alert("Переименовать",isPresented:$rename) {
-                TextField("Имя",text:$draft)
-                Button("Сохранить") {
-                    let title = draft.trimmingCharacters(in:.whitespacesAndNewlines)
-                    if !title.isEmpty { item.name = title; save(item) }
-                }
-                Button("Отмена",role:.cancel) {}
-            }
-            .alert("Удалить подборку? Фото останутся в галерее.",isPresented:$deleting) {
-                Button("Удалить",role:.destructive) { removed = true; save(nil) }
-                Button("Отмена",role:.cancel) {}
-            }
-        }
-        .task(id:run) { await search() }
-        .onChange(of:phase) { _ in if !removed { save(item) }; run = UUID() }
-        .onChange(of:review?.id) { _ in run = UUID() }
-        .onDisappear { if !removed { save(item) } }
-        .fullScreenCover(item:$review,onDismiss:{
-            seen = Set(UserDefaults.standard.stringArray(forKey:"seen") ?? [])
-            refresh()
-            run = UUID()
-        }) { Review(deck:$0,index:index,feed:feed) }
-    }
-}
-
 struct Home: View {
     @AppStorage("scanCloud1") private var cloudScan = false
     @StateObject private var prefs = Preferences()
@@ -1268,6 +903,7 @@ struct Home: View {
     func refreshResults(_ batch: [String:Finding]? = nil) {
         let terms = Array(Set(prefs.recent + (query.isEmpty ? [] : [query])))
         let source = photos
+        let includeSeen = searchAll
         let catalog = index
         let names = [String:String]()
 
@@ -1287,10 +923,11 @@ struct Home: View {
                 for asset in source { search.update(asset.localIdentifier,initial[asset.localIdentifier]) }
             }
             let found = terms.map { term in
-                catalog.history.make("q"+term,term,(search.hits[term] ?? IndexSet()).map { source[$0] })
+                let items = (search.hits[term] ?? IndexSet()).compactMap { source.indices.contains($0) ? source[$0] : nil }
+                return includeSeen ? Deck(title:term,photos:items,cover:items.first,key:"q"+term) : catalog.history.make("q"+term,term,items)
             }
             let classified = Subject.allCases.map { subject in
-                catalog.history.make(subject.key,subject.title,(search.subjects[subject.rawValue] ?? IndexSet()).map { source[$0] })
+                catalog.history.make(subject.key,subject.title,(search.subjects[subject.rawValue] ?? IndexSet()).compactMap { source.indices.contains($0) ? source[$0] : nil })
             }
             DispatchQueue.main.async {
                 guard token == searchID else { return }
@@ -1326,11 +963,12 @@ struct Home: View {
         typing = false
         deck = item
     }
+    @State private var searchAll = false
     var searchBox: some View {
         VStack(spacing: 12) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Машины, город, имя…", text: $input)
+                TextField("Машины, город, текст, год…", text: $input)
                     .focused($typing).submitLabel(.search).onSubmit { search() }
                     .onChange(of: input) { text in if text != query { query = "" } }
                 if !input.isEmpty {
@@ -1338,6 +976,9 @@ struct Home: View {
                     Button { search() } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
                 }
             }.padding(13).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 17))
+            if !query.isEmpty {
+                Toggle("Включая просмотренные",isOn:$searchAll).font(.subheadline).onChange(of:searchAll) { _ in refreshResults() }
+            }
             if !query.isEmpty, let item = results.first(where: { $0.title == query }) {
                 if item.total > 0 {
                     Button { open(item) } label: { Tile(group: item, wide: true) }
@@ -1416,7 +1057,7 @@ struct Home: View {
         NavigationStack {
             List {
                 Section {
-                    NavigationLink { SwipeTutorial() } label: { Label("Инструкция",systemImage:"book.fill") }
+                    NavigationLink { SwipeTutorial(photos:photos,index:index,feed:additions) } label: { Label("Инструкция",systemImage:"book.fill") }
                     Picker("Миниатюры",selection:$columns) {
                         Text("Маленькие · 10 в ряд").tag(10)
                         Text("Средние · 7 в ряд").tag(7)
@@ -1445,7 +1086,7 @@ struct Home: View {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"1.beta1")
+                    LabeledContent("Версия",value:"1.beta2")
                 }
             }.navigationTitle("Настройки")
         }
@@ -1582,7 +1223,7 @@ struct Home: View {
                     HStack {
                         Label(title, systemImage: icon).font(.headline)
                         Spacer()
-                        if !subjects { Text("\(groups.count)").foregroundStyle(.secondary) }
+                        Text("\(groups.count)").foregroundStyle(.secondary)
                         Image(systemName: "chevron.down").rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
                     }.padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain)
@@ -1595,9 +1236,8 @@ struct Home: View {
             }.zIndex(2)
             if open.wrappedValue {
                 VStack {
-                    if groups.isEmpty && !subjects { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
+                    if groups.isEmpty { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
                     else { grid(groups) }
-                    if subjects { PortraitTiles(photos:photos,index:index,feed:additions,reload:reload) }
                 }.transition(.opacity.combined(with: .scale(scale:0.97,anchor:.top)))
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
@@ -1867,6 +1507,192 @@ struct RemovalStats: View {
     }
 }
 
+
+enum CropMath {
+    static func rect(_ size:CGSize,_ ratio:CGFloat,_ zoom:CGFloat,_ x:CGFloat,_ y:CGFloat) -> CGRect {
+        let w = min(size.width,size.height*ratio)/max(1,zoom)
+        let h = w/ratio
+        return CGRect(x:max(0,size.width-w)*min(1,max(0,x)),y:max(0,size.height-h)*min(1,max(0,y)),width:w,height:h)
+    }
+}
+struct PhotoCrop: View {
+    let asset:PHAsset
+    let practice:Bool
+    let done:(PHAsset)->Void
+    @Environment(\.dismiss) var dismiss
+    @State private var input:PHContentEditingInput?
+    @State private var image:UIImage?
+    @State private var size = CGSize.zero
+    @State private var width = ""
+    @State private var height = ""
+    @State private var x:CGFloat = 0.5
+    @State private var y:CGFloat = 0.5
+    @State private var anchor:CGPoint?
+    @State private var zoom:Double = 1
+    @State private var busy = false
+    @State private var message = ""
+    @FocusState private var typing:Bool
+    var ratio:CGFloat? {
+        guard let a = Double(width.replacingOccurrences(of:",",with:".")),
+              let b = Double(height.replacingOccurrences(of:",",with:".")),
+              a > 0, b > 0, (0.01...100).contains(a/b) else { return nil }
+        return CGFloat(a/b)
+    }
+    func select(_ a:Int,_ b:Int) {
+        width = String(a); height = String(b)
+        x = 0.5; y = 0.5; zoom = 1; typing = false
+    }
+    static func source(_ input:PHContentEditingInput) -> CIImage? {
+        guard let url = input.fullSizeImageURL, let ci = CIImage(contentsOf:url) else { return nil }
+        let oriented = ci.oriented(forExifOrientation:input.fullSizeImageOrientation)
+        return oriented.transformed(by:CGAffineTransform(translationX:-oriented.extent.minX,y:-oriented.extent.minY))
+    }
+    func load() {
+        let opts = PHContentEditingInputRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        opts.canHandleAdjustmentData = { _ in false }
+        asset.requestContentEditingInput(with:opts) { data,_ in
+            DispatchQueue.global(qos:.userInitiated).async {
+                guard let data, let ci = Self.source(data) else {
+                    DispatchQueue.main.async { message = "Не удалось получить оригинал. Проверьте доступ к iCloud." }
+                    return
+                }
+                let s = ci.extent.size
+                let scale = min(1,1600/max(s.width,s.height))
+                let small = ci.transformed(by:CGAffineTransform(scaleX:scale,y:scale))
+                let preview = CIContext().createCGImage(small,from:small.extent)
+                DispatchQueue.main.async {
+                    guard let preview else { message = "Нет предпросмотра"; return }
+                    input = data; size = s; image = UIImage(cgImage:preview)
+                    select(Int(s.width),Int(s.height))
+                }
+            }
+        }
+    }
+    func commit() {
+        guard let input, let ratio, !busy else { return }
+        if practice { dismiss(); return }
+        let region = CropMath.rect(size,ratio,CGFloat(zoom),x,y)
+        let r = CGRect(x:region.minX.rounded(.up),y:(size.height-region.maxY).rounded(.up),width:region.width.rounded(.down),height:region.height.rounded(.down))
+        guard r.width >= 1, r.height >= 1 else { message = "Слишком маленькая рамка"; return }
+        busy = true
+        let id = asset.localIdentifier
+        DispatchQueue.global(qos:.userInitiated).async {
+            do {
+                guard let source = Self.source(input),let color = CGColorSpace(name:CGColorSpace.sRGB) else { throw CocoaError(.fileReadCorruptFile) }
+                let output = PHContentEditingOutput(contentEditingInput:input)
+                output.adjustmentData = PHAdjustmentData(formatIdentifier:"com.ramslolx.razswipe.crop",formatVersion:"1",data:try JSONEncoder().encode(r))
+                let crop = source.cropped(to:r).transformed(by:CGAffineTransform(translationX:-r.minX,y:-r.minY))
+                try CIContext().writeJPEGRepresentation(of:crop,to:output.renderedContentURL,colorSpace:color,options:[:])
+                try PHPhotoLibrary.shared().performChangesAndWait {
+                    PHAssetChangeRequest(for:asset).contentEditingOutput = output
+                }
+                let updated = PHAsset.fetchAssets(withLocalIdentifiers:[id],options:nil).firstObject ?? asset
+                DispatchQueue.main.async {
+                    trace("crop saved size=\(Int(r.width))x\(Int(r.height))")
+                    done(updated); busy = false; dismiss()
+                }
+            } catch {
+                failure("crop save",error)
+                DispatchQueue.main.async { message = error.localizedDescription; busy = false }
+            }
+        }
+    }
+    func canvas(_ photo:UIImage) -> some View {
+        GeometryReader { geo in
+            let scale = min(geo.size.width/size.width,geo.size.height/size.height)
+            let frame = CGSize(width:size.width*scale,height:size.height*scale)
+            let rect = CropMath.rect(frame,ratio ?? size.width/size.height,CGFloat(zoom),x,y)
+            ZStack(alignment:.topLeading) {
+                Image(uiImage:photo).resizable().frame(width:frame.width,height:frame.height)
+                Path { p in p.addRect(CGRect(origin:.zero,size:frame)); p.addRect(rect) }
+                    .fill(.black.opacity(0.61),style:FillStyle(eoFill:true))
+                Rectangle().stroke(.white,lineWidth:2).frame(width:rect.width,height:rect.height).offset(x:rect.minX,y:rect.minY)
+            }.frame(width:frame.width,height:frame.height).contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance:0).onChanged { v in
+                typing = false
+                let start = anchor ?? CGPoint(x:x,y:y)
+                anchor = start
+                if frame.width-rect.width > 0.1 { x = min(1,max(0,start.x+v.translation.width/(frame.width-rect.width))) }
+                if frame.height-rect.height > 0.1 { y = min(1,max(0,start.y+v.translation.height/(frame.height-rect.height))) }
+            }.onEnded { _ in anchor = nil })
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+        }
+    }
+    var body: some View {
+        NavigationStack {
+            VStack(spacing:12) {
+                if let image {
+                    canvas(image)
+                    Text("Перетащите рамку. Ползунок меняет её размер.").font(.caption)
+                    Slider(value:$zoom,in:1...6).accessibilityLabel("Масштаб обрезки")
+                    ScrollView(.horizontal,showsIndicators:false) {
+                        HStack {
+                            ForEach(["1:1","4:3","3:4","16:9","9:16","3:2","2:3"],id:\.self) { pair in
+                                Button(pair) {
+                                    let values = pair.split(separator:":").compactMap { Int($0) }
+                                    select(values[0],values[1])
+                                }
+                            }
+                            Button("Сброс") { select(Int(size.width),Int(size.height)) }
+                        }.buttonStyle(.bordered)
+                    }
+                    HStack {
+                        Text("Пропорции")
+                        TextField("Ширина",text:$width)
+                        Text(":")
+                        TextField("Высота",text:$height)
+                    }.textFieldStyle(.roundedBorder).keyboardType(.decimalPad).focused($typing)
+                    if ratio == nil { Text("Введите положительные числа от 1:100 до 100:1").foregroundStyle(.red).font(.caption) }
+                    Text(practice ? "Тренировка. Снимок останется без изменений." : "Сохранение сразу изменит этот снимок в «Фото». Оригинал можно восстановить там же.").font(.footnote)
+                } else if message.isEmpty { ProgressView("Получение оригинала…") }
+                if !message.isEmpty { Text(message).foregroundStyle(.red).font(.footnote) }
+                if busy { ProgressView("Сохранение…") }
+            }.padding().navigationTitle("Обрезка").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement:.confirmationAction) {
+                    Button(practice ? "Закрыть" : "Сохранить") { commit() }.disabled(image == nil || ratio == nil)
+                }
+                ToolbarItemGroup(placement:.keyboard) { Spacer(); Button("Готово") { typing = false } }
+            }
+        }.disabled(busy).interactiveDismissDisabled(busy).onAppear { if image == nil { load() } }
+    }
+}
+
+struct SwipeTutorial: View {
+    let photos:[PHAsset]
+    let index:LibraryIndex
+    let feed:Feed
+    @State private var deck:Deck?
+    var body: some View {
+        List {
+            Section("Тренировка на ваших снимках") {
+                Text("Выберите кадр в сетке и попробуйте четыре свайпа. Можно открыть обрезку или отменить свайп кнопкой внизу. В тренировке оригиналы, альбомы и история останутся без изменений.")
+                Button("Начать тренировку") { deck = Deck(title:"Тренировка",photos:Array(photos.prefix(40)),key:"training") }
+                    .disabled(photos.isEmpty)
+                if photos.isEmpty { Text("Для тренировки нужен доступ к медиатеке.").font(.caption) }
+            }
+            Section("Свайпы") {
+                ForEach(Pick.allCases,id:\.self) { p in
+                    Label(p.rawValue,systemImage:p.icon).foregroundStyle(p.color)
+                        .badge(Text(p == .trash ? "Влево" : p == .keep ? "Вправо" : p == .star ? "Вверх" : "Вниз"))
+                }
+            }
+            Section("Обычный просмотр") {
+                Text("Нажмите «Выйти», чтобы применить решения и вернуться к сетке. Подтвердите удаление в iOS. Второй выход вернёт на главный экран.")
+                Text("Для обычных фото и скриншотов нажмите кнопку обрезки вверху. Выберите пропорции, передвиньте рамку и сохраните. Это изменение применяется сразу. Для возврата оригинала откройте «Фото».")
+                Text("Удерживайте Live Photo. Перематывайте видео ползунком и переключайте звук кнопкой динамика.")
+            }
+            Section("Поиск") {
+                Text("Введите «город», «кошки», название альбома или «декабрь 2026». Добавляйте слова, чтобы сузить результаты. Если уже смотрели снимок, включите «Включая просмотренные».")
+                Text("Откройте приложение для уточнения меток. Если остались пропуски, разрешите загрузку из iCloud в настройках и нажмите «Повторить».")
+            }
+        }.navigationTitle("Инструкция")
+        .fullScreenCover(item:$deck) { Review(deck:$0,index:index,feed:feed) }
+    }
+}
+
 struct Review: View {
     @State private var committed = Set<String>()
     func returnToGrid(saved: Bool) {
@@ -1886,7 +1712,22 @@ struct Review: View {
         trace("returned to grid remaining=\(queue.count)")
     }
     @State private var browsing = true
-    @AppStorage("aspect07") var aspect = 0
+    @State private var cropping = false
+    @State private var revision = UUID()
+    var practice:Bool { deck.key == "training" }
+    var lesson:String {
+        let steps = ["Влево — в корзину","Вправо — оставить","Вверх — в избранное","Вниз — выбрать альбом","Нажмите ↶ внизу, чтобы вернуть кадр"]
+        let last = choices.last.map { "Выбрано «" + $0.pick.rawValue + "». " } ?? ""
+        return last + steps[min(choices.count,4)]
+    }
+    func updated(_ asset:PHAsset) {
+        let id = asset.localIdentifier
+        PreviewPool.shared.cache.removeObject(forKey:id as NSString)
+        if let n = queue.firstIndex(where:{$0.localIdentifier == id}) { queue[n] = asset }
+        if let n = deck.photos.firstIndex(where:{$0.localIdentifier == id}) { deck.photos[n] = asset }
+        ready = nil
+        revision = UUID()
+    }
     var overview: some View {
         VStack(spacing:10) {
             HStack {
@@ -1898,6 +1739,7 @@ struct Review: View {
             }.padding(.horizontal)
             ProgressView(value:Meter(done:deck.done,total:deck.total).ratio).tint(.mint).padding(.horizontal)
             if queue.isEmpty { Spacer(); Text("Всё просмотрено").foregroundStyle(.secondary); Spacer() }
+            if practice { Text("Коснитесь миниатюры. Это тренировка на ваших файлах, все изменения отключены.").font(.footnote).foregroundStyle(.secondary).padding(.horizontal) }
             ContactSheet(items:queue) { i in
                 guard queue.indices.contains(i) else { return }
                 if i > 0 { queue = Array(queue[i...]) + Array(queue[..<i]) }
@@ -1970,7 +1812,7 @@ struct Review: View {
     }
     func choose(_ pick: Pick) {
         guard !busy, let asset = current, ready == asset.localIdentifier else { return }
-        if pick == .trash && !asset.canPerform(.delete) || pick == .star && !asset.isFavorite && !asset.canPerform(.properties) {
+        if !practice && (pick == .trash && !asset.canPerform(.delete) || pick == .star && !asset.isFavorite && !asset.canPerform(.properties)) {
             error = "iOS не разрешает это действие для этого файла."
             return
         }
@@ -1979,6 +1821,7 @@ struct Review: View {
         else { record(Decision(pick: pick)) }
     }
     func apply() {
+        if practice { returnToGrid(saved:false); return }
         guard !busy else { return }
         trace("exit decisions=\(choices.count)")
         if choices.isEmpty { returnToGrid(saved:false); return }
@@ -2044,6 +1887,7 @@ struct Review: View {
     var albumSheet: some View {
         NavigationStack {
             List {
+                if practice { Text("Тренировка. Альбомы не изменятся.") }
                 Section("Создать при выходе") {
                     HStack {
                         TextField("Название альбома", text: $newName)
@@ -2073,9 +1917,28 @@ struct Review: View {
         }
     }
 
+    var undoButton: some View {
+                Button {
+                    if let last = queue.prefix(choices.count).last, let kind = index.types[last.localIdentifier] {
+                        if allowed.insert(kind).inserted { lastSelection = allowed; rebuild() }
+                    }
+                    ready = nil
+                    trace("undo")
+                    _ = choices.popLast()
+                } label: {
+                    VStack(spacing:5) {
+                        Image(systemName:"arrow.uturn.backward").font(.title3.bold()).frame(width:48,height:48).background(Color.secondary.opacity(0.13),in:Circle())
+                        Text("Назад").font(.caption)
+                        Text(" ").font(.caption.bold())
+                    }.frame(maxWidth:.infinity)
+                }.accessibilityLabel("Отменить свайп").disabled(choices.isEmpty)
+    }
     var controls: some View {
         HStack(spacing: 2) {
             ForEach(Pick.allCases, id: \.self) { p in
+                if p == .album {
+                    undoButton
+                }
                 Button { trace("action button"); choose(p) } label: {
                     VStack(spacing: 5) {
                         Image(systemName: p.icon).font(.title3).frame(width: 48, height: 48)
@@ -2123,29 +1986,14 @@ struct Review: View {
                 Spacer()
                 Text("\(min(choices.count + 1, queue.count))/\(queue.count)").monospacedDigit().bold()
                 Spacer()
-                Menu {
-                    Picker("Формат просмотра",selection:$aspect) {
-                        Text("Оригинал").tag(0)
-                        Text("Заполнить").tag(1)
-                        Text("1:1").tag(2)
-                        Text("4:3").tag(3)
-                        Text("16:9").tag(4)
-                        Text("9:16").tag(5)
-                    }
-                } label: { Image(systemName:"aspectratio").frame(width:36,height:44) }.accessibilityLabel("Формат просмотра")
+                if let a = current, a.mediaType == .image, index.types[a.localIdentifier] != .gif,
+                   !a.mediaSubtypes.contains(.photoLive), a.canPerform(.content) {
+                    Button { cropping = true } label: { Image(systemName:"crop").frame(width:44,height:44) }.accessibilityLabel("Обрезать снимок")
+                }
                 Button { filters = true } label: {
                     Image(systemName: allowed.count == 4 ? "gearshape" : "gearshape.fill").frame(width: 40, height: 44)
                 }.accessibilityLabel("Фильтр медиа")
-                Button {
-                    if let last = queue.prefix(choices.count).last, let kind = index.types[last.localIdentifier] {
-                        if allowed.insert(kind).inserted { lastSelection = allowed; rebuild() }
-                    }
-                    ready = nil
-                    trace("undo")
-                    _ = choices.popLast()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward").frame(width: 50, height: 44)
-                }.accessibilityLabel("Отменить свайп").disabled(choices.isEmpty)
+
             }
 
             HStack {
@@ -2161,7 +2009,11 @@ struct Review: View {
                         .font(.subheadline)
                 }
             }
+            if practice { Text(lesson).font(.footnote.bold()).foregroundStyle(.indigo).multilineTextAlignment(.center) }
             if let asset = current {
+                if let date = asset.creationDate {
+                    Text(date.formatted(date:.long,time:.shortened)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                } else { Text("Дата неизвестна").font(.caption) }
                 if asset.isFavorite || !membership.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
@@ -2173,10 +2025,10 @@ struct Review: View {
                     }.fixedSize(horizontal: false, vertical: true)
                 }
                 Card(next: choices.count + 1 < queue.count ? queue[choices.count + 1] : nil, asset: asset, kind: index.types[asset.localIdentifier] ?? .photo,
-                     active: !filters && !selecting && !busy && phase == .active,
+                     active: !cropping && !filters && !selecting && !busy && phase == .active,
                      muted: $muted, ready: $ready, choose: { pick in
                         if current?.localIdentifier == asset.localIdentifier && !selecting && !filters { choose(pick) }
-                     }).id(asset.localIdentifier)
+                     }).id(asset.localIdentifier + revision.uuidString)
             } else {
                 Spacer()
                 if choices.count < deck.photos.count {
@@ -2193,7 +2045,7 @@ struct Review: View {
                 ProgressView(value: progress.ratio).tint(.mint)
                 Text("\(progress.percent)%").font(.subheadline.bold()).monospacedDigit()
             }.animation(.easeOut(duration: 0.22), value: progress.done)
-            Text("При выходе выбор применится").font(.footnote).foregroundStyle(.secondary)
+            Text(practice ? "Тренировка · изменения не сохраняются" : "Свайпы применятся при выходе").font(.footnote).foregroundStyle(.secondary)
         }.padding().disabled(busy).interactiveDismissDisabled()
         .overlay { if busy { ProgressView("Сохранение…").padding().background(.regularMaterial) } }
         .onChange(of: random) { trace("random=\($0)"); rebuild() }
@@ -2204,6 +2056,9 @@ struct Review: View {
         .sheet(isPresented: $filters, onDismiss: {
             if lastSelection != allowed { rebuild(); lastSelection = allowed }
         }) { filterSheet }
+        .sheet(isPresented:$cropping) {
+            if let asset = current { PhotoCrop(asset:asset,practice:practice,done:updated) }
+        }
         .sheet(isPresented: $selecting) { albumSheet }
         .alert("Изменения не сохранены", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) {
             Button("Вернуться к просмотру", role: .cancel) {}
@@ -2345,7 +2200,7 @@ extension PHAsset {
 }
 
 struct Card: View {
-    @AppStorage("aspect07") var aspect = 0
+
     let next: PHAsset?
     let asset: PHAsset
     let kind: Kind
@@ -2530,13 +2385,7 @@ struct Card: View {
             }
         }
     }
-    func box(_ bounds:CGSize) -> CGSize {
-        if aspect == 0 { return asset.fitted(bounds) }
-        if aspect == 1 { return bounds }
-        let ratio:CGFloat = aspect == 2 ? 1 : aspect == 3 ? 4.0/3 : aspect == 4 ? 16.0/9 : 9.0/16
-        let w = max(1,min(bounds.width,bounds.height*ratio))
-        return CGSize(width:w,height:w/ratio)
-    }
+    func box(_ bounds:CGSize) -> CGSize { asset.fitted(bounds) }
     var stack: some View {
         GeometryReader { geo in
             let size = box(geo.size)
