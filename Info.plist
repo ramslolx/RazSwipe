@@ -5,8 +5,8 @@
 <key>CFBundleIdentifier</key><string>com.ramslolx.razswipe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleShortVersionString</key><string>0.6</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.7</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>CFBundleDevelopmentRegion</key><string>ru</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
@@ -19,4 +19,5 @@
 <key>NSContactsUsageDescription</key><string>Выберите имя для поиска снимков в привязанном альбоме.</string>
 <key>UIBackgroundModes</key><array><string>processing</string></array>
 <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>com.ramslolx.razswipe.scan</string><string>com.ramslolx.razswipe.*</string></array>
+<key>NSSupportsLiveActivities</key><true/>
 </dict></plist>
