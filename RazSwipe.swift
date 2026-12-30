@@ -169,6 +169,35 @@ func cpuIfNeeded(_ request: VNRequest,_ bg: Bool) {
 }
 
 private let softwareContext = CIContext(options:[.useSoftwareRenderer:true,.cacheIntermediates:false])
+enum ScanImage {
+    static func read(_ asset: PHAsset,_ background: Bool) -> UIImage? {
+        var image: UIImage?
+        var cloud = false
+        var code = "none"
+        let network = !background && UserDefaults.standard.bool(forKey:"scanCloud1")
+        for attempt in 0..<(network ? 3 : 2) {
+            if Task.isCancelled { return nil }
+            let opts = PHImageRequestOptions()
+            opts.isSynchronous = true
+            opts.isNetworkAccessAllowed = attempt == 2
+            opts.deliveryMode = attempt == 1 ? .fastFormat : .highQualityFormat
+            opts.resizeMode = .fast
+            let side: CGFloat = attempt == 1 ? 256 : 448
+            PHImageManager.default().requestImage(for:asset,targetSize:CGSize(width:side,height:side),contentMode:.aspectFit,options:opts) { value,info in
+                image = value
+                if info?[PHImageResultIsInCloudKey] as? Bool == true { cloud = true }
+                if let e = info?[PHImageErrorKey] as? NSError { code = "\(e.domain)/\(e.code)" }
+            }
+            if image?.cgImage != nil {
+                if attempt > 0 { trace("thumbnail recovered attempt=\(attempt) cloud=\(cloud)") }
+                return image
+            }
+        }
+        trace("thumbnail unavailable type=\(asset.mediaType.rawValue) cloud=\(cloud) network=\(network) error=\(code) bg=\(background)")
+        return nil
+    }
+}
+
 enum Subject: Int, CaseIterable {
     case person = 1, group = 2, cat = 4, dog = 8
     var key: String { "s\(rawValue)" }
@@ -181,15 +210,7 @@ enum Subject: Int, CaseIterable {
         }
     }
     static func classify(_ asset: PHAsset, background: Bool, position:Int, previous: Int?, visionFailed: inout Bool) -> Finding? {
-        let opts = PHImageRequestOptions()
-        opts.isSynchronous = true
-        opts.isNetworkAccessAllowed = false
-        opts.resizeMode = .fast
-        opts.deliveryMode = .highQualityFormat
-        var image: UIImage?
-        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 448, height: 448),
-            contentMode: .aspectFit, options: opts) { value, _ in image = value }
-        guard let image, let cg = image.cgImage else { trace("thumbnail unavailable item=\(position) bg=\(background)"); return nil }
+        guard let image = ScanImage.read(asset, background), let cg = image.cgImage else { return nil }
         let orientation: CGImagePropertyOrientation
         switch image.imageOrientation {
         case .down: orientation = .down
@@ -428,13 +449,13 @@ final class IncrementalSearch {
                 registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: candidate, using: .main) { task in
                 Task { @MainActor in
                     guard self.running, let job = task as? BGContinuedProcessingTask else {
-                        task.setTaskCompleted(success: false)
+                        task.setTaskCompleted(success: !self.running)
                         return
                     }
                     self.systemTask = true
                     self.continuous = job
                     job.progress.totalUnitCount = Int64(max(1,2*self.total+1))
-                    job.progress.completedUnitCount = Int64(self.units)
+                    job.progress.completedUnitCount = Int64(self.units + 2*self.missed)
                     trace("background granted")
                     job.expirationHandler = { Task { @MainActor in trace("system expiration or cancellation"); if self.continuous === job { self.stop(automatic: true) } } }
                     self.endTicket()
@@ -459,7 +480,7 @@ final class IncrementalSearch {
     func finish(_ success: Bool) {
         if #available(iOS 26.0, *), registered && continuous == nil { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
         trace("task finish success=\(success) granted=\(systemTask) count=\(count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
-        if success, #available(iOS 26.0,*), let job = continuous as? BGContinuedProcessingTask { job.progress.completedUnitCount = job.progress.totalUnitCount }
+        if success && !resume && missed == 0, #available(iOS 26.0,*), let job = continuous as? BGContinuedProcessingTask { job.progress.completedUnitCount = job.progress.totalUnitCount }
         continuous?.expirationHandler = nil
         continuous?.setTaskCompleted(success: success)
         systemTask = false
@@ -474,7 +495,7 @@ final class IncrementalSearch {
         generation = UUID()
         worker?.cancel()
         paused = !automatic
-        finish(false)
+        finish(!automatic)
     }
     func start(_ assets: [PHAsset]) {
         guard !running, !assets.isEmpty else { return }
@@ -579,8 +600,8 @@ final class IncrementalSearch {
         trace("scan \(count)/\(total) missing=\(missed) pending=\(pending) protected=\(UIApplication.shared.isProtectedDataAvailable) batch=\(data.count) db=\(ok)")
         if !data.isEmpty { updates.send(data) }
         if #available(iOS 26.0, *), let job = continuous as? BGContinuedProcessingTask {
-            job.progress.completedUnitCount = Int64(units)
-            job.updateTitle("RazSwipe",subtitle:"Проверено \(count)/\(total) · Метки \(count-remainingTags)")
+            job.progress.completedUnitCount = Int64(units + 2*missed)
+            job.updateTitle("RazSwipe",subtitle: missed > 0 ? "Проверено \(count+missed)/\(total) · Пропущено \(missed)" : "Проверено \(count)/\(total) · Метки \(count-remainingTags)")
         }
     }
     func completed(_ token: UUID,_ deferred: Int) {
@@ -610,7 +631,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-0.9-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-1.beta1-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -619,7 +640,7 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 0.9 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 1.beta1 iOS \(UIDevice.current.systemVersion)")
             write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
             write("scan registered=\(scan.registrationOK) granted=\(scan.systemTask) running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
@@ -877,7 +898,360 @@ struct SwipeTutorial: View {
     }
 }
 
+
+struct MatchScore: Codable {
+    let modified: Double
+    let distance: Float
+}
+struct PortraitSet: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var animal: Bool
+    var examples = [String]()
+    var excluded = Set<String>()
+    var scores = [String:MatchScore]()
+    var signature = ""
+}
+@MainActor final class PortraitShelf: ObservableObject {
+    @Published var sets: [PortraitSet] = []
+    @Published var warning = false
+    private let file = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("portraitSets1.json")
+    init() {
+        guard FileManager.default.fileExists(atPath:file.path) else { return }
+        do { sets = try JSONDecoder().decode([PortraitSet].self,from:Data(contentsOf:file)) }
+        catch { warning = true; failure("profiles load",error) }
+    }
+    func save() {
+        do {
+            try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try JSONEncoder().encode(sets).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            warning = false
+        } catch { warning = true; failure("profiles save",error) }
+    }
+}
+enum Similarity {
+    static func prints(_ asset:PHAsset, animal:Bool, sample:Bool) -> [VNFeaturePrintObservation] {
+        guard let ui = ScanImage.read(asset,false) else { return [] }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = CGSize(width:ui.size.width*ui.scale,height:ui.size.height*ui.scale)
+        guard size.width > 0, size.height > 0,
+            let cg = UIGraphicsImageRenderer(size:size,format:format).image(actions:{ _ in
+                ui.draw(in:CGRect(origin:.zero,size:size))
+            }).cgImage else { return [] }
+        do {
+            let handler = VNImageRequestHandler(cgImage:cg,options:[:])
+            let boxes:[CGRect]
+            if animal {
+                let request = VNRecognizeAnimalsRequest()
+                try handler.perform([request])
+                boxes = (request.results ?? []).map(\.boundingBox)
+            } else {
+                let request = VNDetectFaceRectanglesRequest()
+                try handler.perform([request])
+                boxes = (request.results ?? []).map(\.boundingBox)
+            }
+            if sample && boxes.count != 1 { return [] }
+            var output = [VNFeaturePrintObservation]()
+            for box in boxes where box.width > 0 && box.height > 0 {
+                let rect = VNImageRectForNormalizedRect(CGRect(x:box.minX,y:1-box.maxY,width:box.width,height:box.height),cg.width,cg.height)
+                guard let crop = cg.cropping(to:rect.integral) else { continue }
+                let request = VNGenerateImageFeaturePrintRequest()
+                request.revision = VNGenerateImageFeaturePrintRequestRevision1
+                request.imageCropAndScaleOption = .scaleFit
+                try VNImageRequestHandler(cgImage:crop,options:[:]).perform([request])
+                if let p = request.results?.first { output.append(p) }
+            }
+            return output
+        } catch { failure("similarity vision",error); return [] }
+    }
+    static func distance(_ values:[VNFeaturePrintObservation],_ refs:[VNFeaturePrintObservation]) -> Float? {
+        var best = Float.infinity
+        for p in values {
+            for ref in refs {
+                var d:Float = 0
+                do { try p.computeDistance(&d,to:ref); best = min(d,best) }
+                catch { failure("similarity distance",error) }
+            }
+        }
+        return best.isFinite ? best : nil
+    }
+}
+
+struct PortraitTiles: View {
+    @StateObject private var shelf = PortraitShelf()
+    @State private var selected:UUID?
+    @State private var create = false
+    @State private var name = ""
+    let photos:[PHAsset]
+    let index:LibraryIndex
+    let feed:Feed
+    let reload:()->Void
+    func add(_ animal:Bool) {
+        let title = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        let item = PortraitSet(name:title.isEmpty ? (animal ? "Питомец" : "Человек") : title,animal:animal)
+        shelf.sets.append(item)
+        shelf.save()
+        selected = item.id
+    }
+    var body: some View {
+        if shelf.warning { Text("Не удалось прочитать или сохранить подборки").foregroundStyle(.red) }
+        LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+            ForEach(shelf.sets) { item in
+                Button { selected = item.id } label: {
+                    ZStack(alignment:.bottomLeading) {
+                        Color.indigo.opacity(0.35)
+                        if let first = item.examples.first, let photo = photos.first(where:{$0.localIdentifier == first}) {
+                            Cover(photo:photo).id(first)
+                        }
+                        Label(item.name,systemImage:item.animal ? "pawprint.fill" : "person.fill")
+                            .lineLimit(1).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(.ultraThinMaterial)
+                    }.aspectRatio(1,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:20))
+                }.buttonStyle(.plain)
+            }
+            Button { name = ""; create = true } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius:20).fill(Color.indigo.opacity(0.12))
+                    VStack { Image(systemName:"plus").font(.largeTitle); Text("Создать") }
+                }.aspectRatio(1,contentMode:.fit)
+            }.disabled(shelf.warning && shelf.sets.isEmpty)
+        }
+        .alert("Новая подборка",isPresented:$create) {
+            TextField("Имя",text:$name)
+            Button("Человек") { add(false) }
+            Button("Кошка или собака") { add(true) }
+            Button("Отмена",role:.cancel) {}
+        }
+        .sheet(isPresented:Binding(get:{selected != nil},set:{if !$0 { selected = nil }}),onDismiss:reload) {
+            if let i = shelf.sets.firstIndex(where:{$0.id == selected}) {
+                PortraitPage(item:shelf.sets[i],photos:photos,index:index,feed:feed) { value in
+                    guard let pos = shelf.sets.firstIndex(where:{$0.id == selected}) else { return }
+                    if let value { shelf.sets[pos] = value } else { shelf.sets.remove(at:pos); selected = nil }
+                    shelf.save()
+                }.id(shelf.sets[i].id)
+            }
+        }
+    }
+}
+
+struct PortraitPage: View {
+    @State var item: PortraitSet
+    let photos:[PHAsset]
+    let index:LibraryIndex
+    let feed:Feed
+    let save:(PortraitSet?)->Void
+    @Environment(\.dismiss) var dismiss
+    @Environment(\.scenePhase) var phase
+    @State private var found = false
+    @State private var picked = [PhotosPickerItem]()
+    @State private var matches = [PHAsset]()
+    @State private var status = ""
+    @State private var notice = ""
+    @State private var draft = ""
+    @State private var rename = false
+    @State private var deleting = false
+    @State private var removed = false
+    @State private var review:Deck?
+    @State private var run = UUID()
+    @State private var paused = false
+    @State private var seen = Set<String>()
+    @AppStorage("matchThreshold1") private var limit:Double = 15
+    @State private var lookup = [String:PHAsset]()
+    func refresh() {
+        let keys = item.scores.filter { pair in
+            Double(pair.value.distance) <= limit && !seen.contains(pair.key) && !item.excluded.contains(pair.key) && !item.examples.contains(pair.key)
+        }.sorted { $0.value.distance < $1.value.distance }
+        matches = keys.compactMap { lookup[$0.key] }
+    }
+    func changed() {
+        notice = ""
+        item.scores.removeAll()
+        matches.removeAll()
+        item.signature = ""
+        save(item)
+        paused = false
+        run = UUID()
+    }
+    @MainActor func search() async {
+        guard !removed, !paused, phase == .active, review == nil else { return }
+        if lookup.isEmpty {
+            lookup = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a})
+        }
+        seen = Set(UserDefaults.standard.stringArray(forKey:"seen") ?? [])
+        let samples = item.examples.compactMap { lookup[$0] }
+        let animal = item.animal
+        guard !samples.isEmpty else { status = "Добавьте образцы"; matches = []; return }
+        status = "Проверяю образцы…"
+        let references = await Task.detached(priority:.utility) { () -> [(String,[VNFeaturePrintObservation])] in
+            samples.map { a in
+                autoreleasepool { (a.localIdentifier,Similarity.prints(a,animal:animal,sample:true)) }
+            }
+        }.value
+        guard !Task.isCancelled else { return }
+        let refs = references.flatMap { $0.1 }
+        notice = refs.count < item.examples.count ? "Подходят \(refs.count) из \(item.examples.count). Используйте кадры с одним лицом или одним питомцем, доступные в «Фото»." : ""
+        guard !refs.isEmpty else { status = "Нет подходящих образцов"; matches = []; return }
+        let signature = references.filter { !$0.1.isEmpty }.map { pair in
+            pair.0 + String(lookup[pair.0]?.modificationDate?.timeIntervalSince1970 ?? 0)
+        }.joined(separator:"|")
+        if signature != item.signature { item.scores = [:]; item.signature = signature }
+        let samplesIDs = Set(item.examples)
+        let mask = animal ? 12 : 3
+        let db = ScannerStore.shared.entries
+        var candidates = [PHAsset]()
+        for a in photos {
+            let id = a.localIdentifier
+            if samplesIDs.contains(id) || seen.contains(id) || item.excluded.contains(id) { continue }
+            let modified = a.modificationDate?.timeIntervalSince1970 ?? 0
+            if item.scores[id]?.modified == modified { continue }
+            item.scores[id] = nil
+            if let prior = db[id], prior.modified == modified && prior.mask & mask == 0 { continue }
+            candidates.append(a)
+        }
+        refresh()
+        var skipped = 0
+        var last = Date()
+        trace("similarity start samples=\(refs.count) candidates=\(candidates.count)")
+        for (i,a) in candidates.enumerated() {
+            if Task.isCancelled { return }
+            let d = await Task.detached(priority:.utility) {
+                autoreleasepool { Similarity.distance(Similarity.prints(a,animal:animal,sample:false),refs) }
+            }.value
+            if Task.isCancelled { return }
+            if let d {
+                item.scores[a.localIdentifier] = MatchScore(modified:a.modificationDate?.timeIntervalSince1970 ?? 0,distance:d)
+            } else { skipped += 1 }
+            if i == 0 || Date().timeIntervalSince(last) > 1 {
+                status = "Сравнение · \(i+1) из \(candidates.count)"
+                refresh()
+                last = Date()
+            }
+            if i % 250 == 249 { save(item) }
+        }
+        refresh()
+        save(item)
+        status = skipped == 0 ? "Сравнение завершено" : "Без сравнения · \(skipped)"
+        trace("similarity complete skipped=\(skipped) results=\(matches.count)")
+    }
+    var samplesView: some View {
+        VStack {
+            Text("Добавьте несколько фото с одним лицом или одним питомцем. Первый кадр станет обложкой. Удаление образца не меняет медиатеку.").font(.footnote).foregroundStyle(.secondary)
+            PhotosPicker(selection:$picked,matching:.images,photoLibrary:.shared()) {
+                Label("Добавить фотографии",systemImage:"plus.circle.fill")
+            }.buttonStyle(.borderedProminent)
+            .onChange(of:picked) { values in
+                guard !values.isEmpty else { return }
+                var count = 0
+                for v in values {
+                    if let id = v.itemIdentifier, lookup[id] != nil, !item.examples.contains(id) {
+                        item.examples.append(id); count += 1
+                    }
+                }
+                picked = []
+                if count > 0 { changed() }
+                else { notice = "Фото уже добавлены или недоступны. Проверьте доступ к медиатеке." }
+            }
+            ScrollView {
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3)) {
+                    ForEach(item.examples,id:\.self) { id in
+                        ZStack(alignment:.topTrailing) {
+                            Color.secondary.opacity(0.15)
+                            if let a = lookup[id] { Cover(photo:a) }
+                            Button { item.examples.removeAll { $0 == id }; changed() } label: {
+                                Image(systemName:"xmark.circle.fill").font(.title2).symbolRenderingMode(.palette).foregroundStyle(.white,.black.opacity(0.7)).padding(5)
+                            }.accessibilityLabel("Убрать образец")
+                        }.aspectRatio(1,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:12))
+                    }
+                }
+            }
+        }
+    }
+    var resultsView: some View {
+        VStack {
+            HStack {
+                Text("Строже").font(.caption)
+                Slider(value:$limit,in:5...30,step:1).onChange(of:limit) { _ in refresh() }
+                Text("Шире").font(.caption)
+            }
+            Text("Сначала самые похожие. Проверьте совпадения. Крестик скрывает кадр только в этой подборке.").font(.footnote).foregroundStyle(.secondary)
+            Button("Начать проверку · \(matches.count)") { open(0) }.buttonStyle(.borderedProminent).disabled(matches.isEmpty)
+            ScrollView {
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:3),count:4),spacing:3) {
+                    ForEach(matches,id:\.localIdentifier) { asset in
+                        ZStack(alignment:.topTrailing) {
+                            Button { if let i = matches.firstIndex(of:asset) { open(i) } } label: {
+                                Color.secondary.opacity(0.15).overlay(Cover(photo:asset)).aspectRatio(1,contentMode:.fit).clipped()
+                            }
+                            Button {
+                                item.excluded.insert(asset.localIdentifier)
+                                refresh(); save(item)
+                            } label: { Image(systemName:"xmark.circle.fill").font(.title3).foregroundStyle(.white,.black).padding(5) }.accessibilityLabel("Не совпадает")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    func open(_ i:Int) {
+        guard matches.indices.contains(i) else { return }
+        let ordered = Array(matches[i...]) + Array(matches.prefix(i))
+        review = Deck(title:item.name,photos:ordered,key:"profile-"+item.id.uuidString)
+    }
+    var body: some View {
+        NavigationStack {
+            VStack {
+                Picker("Раздел",selection:$found) {
+                    Text("Ваши данные").tag(false)
+                    Text("Найденные данные").tag(true)
+                }.pickerStyle(.segmented)
+                HStack {
+                    Text(paused ? "На паузе" : status).font(.caption)
+                    Spacer()
+                    if !item.examples.isEmpty {
+                        Button(paused ? "Продолжить" : "Пауза") { paused.toggle(); run = UUID() }
+                        Button { paused = false; run = UUID() } label: { Image(systemName:"arrow.clockwise") }.accessibilityLabel("Повторить поиск")
+                    }
+                }
+                if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.orange) }
+                if found { resultsView } else { samplesView }
+            }.padding(.horizontal).navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("Выйти") { dismiss() } }
+                ToolbarItem(placement:.primaryAction) {
+                    Menu {
+                        Button("Переименовать") { draft = item.name; rename = true }
+                        Button("Вернуть скрытые") { item.excluded = []; refresh(); save(item); run = UUID() }
+                        Button("Удалить подборку",role:.destructive) { deleting = true }
+                    } label: { Image(systemName:"ellipsis.circle") }
+                }
+            }
+            .alert("Переименовать",isPresented:$rename) {
+                TextField("Имя",text:$draft)
+                Button("Сохранить") {
+                    let title = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+                    if !title.isEmpty { item.name = title; save(item) }
+                }
+                Button("Отмена",role:.cancel) {}
+            }
+            .alert("Удалить подборку? Фото останутся в галерее.",isPresented:$deleting) {
+                Button("Удалить",role:.destructive) { removed = true; save(nil) }
+                Button("Отмена",role:.cancel) {}
+            }
+        }
+        .task(id:run) { await search() }
+        .onChange(of:phase) { _ in if !removed { save(item) }; run = UUID() }
+        .onChange(of:review?.id) { _ in run = UUID() }
+        .onDisappear { if !removed { save(item) } }
+        .fullScreenCover(item:$review,onDismiss:{
+            seen = Set(UserDefaults.standard.stringArray(forKey:"seen") ?? [])
+            refresh()
+            run = UUID()
+        }) { Review(deck:$0,index:index,feed:feed) }
+    }
+}
+
 struct Home: View {
+    @AppStorage("scanCloud1") private var cloudScan = false
     @StateObject private var prefs = Preferences()
     @ObservedObject private var scan = ScannerStore.shared
     @Environment(\.accessibilityReduceMotion) var reduce
@@ -976,13 +1350,13 @@ struct Home: View {
             if scan.running || scan.paused || scan.missed > 0 || scan.remainingTags > 0 {
                 HStack {
                     VStack(alignment: .leading) {
-                        Text(scan.running ? "Распознавание · \(scan.count) из \(scan.total)" : scan.paused ? "Поиск приостановлен" : scan.missed > 0 ? "Нет миниатюр · \(scan.missed)" : "Метки в очереди").font(.caption)
+                        Text(scan.running ? "Распознавание · \(scan.count) из \(scan.total)" : scan.paused ? "Поиск приостановлен" : scan.missed > 0 ? "Пропущено · \(scan.missed)" : "Метки в очереди").font(.caption)
                         if scan.remainingTags > 0 {
                             Text("Для поиска по словам осталось уточнить · \(scan.remainingTags)").font(.caption2).foregroundStyle(.secondary)
                         }
                         ProgressView(value: Double(scan.units), total: Double(max(1,2*scan.total)))
                     }
-                    Button(scan.running ? "Пауза" : "Продолжить") {
+                    Button(scan.running ? "Пауза" : scan.missed > 0 ? "Повторить" : "Продолжить") {
                         if scan.running { scan.stop() } else { scan.start(photos) }
                     }.font(.caption.bold())
                 }
@@ -1060,13 +1434,18 @@ struct Home: View {
                     }
                     Button("Начать просмотр заново") { reset = true }
                 }
+                Section {
+                    Toggle("Загружать из iCloud для поиска",isOn:$cloudScan)
+                } footer: {
+                    Text("Если миниатюра недоступна на iPhone, при открытом приложении можно запросить её из iCloud. Возможен расход мобильного трафика. После включения нажмите «Повторить» на главном экране.")
+                }
                 RemovalStats()
                 DiagnosticSection()
                 Section {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"0.9")
+                    LabeledContent("Версия",value:"1.beta1")
                 }
             }.navigationTitle("Настройки")
         }
@@ -1203,7 +1582,7 @@ struct Home: View {
                     HStack {
                         Label(title, systemImage: icon).font(.headline)
                         Spacer()
-                        Text("\(groups.count)").foregroundStyle(.secondary)
+                        if !subjects { Text("\(groups.count)").foregroundStyle(.secondary) }
                         Image(systemName: "chevron.down").rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
                     }.padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain)
@@ -1216,8 +1595,9 @@ struct Home: View {
             }.zIndex(2)
             if open.wrappedValue {
                 VStack {
-                    if groups.isEmpty { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
+                    if groups.isEmpty && !subjects { Text(subjects && scan.running ? "Идёт поиск…" : "Пока пусто").foregroundStyle(.secondary) }
                     else { grid(groups) }
+                    if subjects { PortraitTiles(photos:photos,index:index,feed:additions,reload:reload) }
                 }.transition(.opacity.combined(with: .scale(scale:0.97,anchor:.top)))
             }
         }.padding(12).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 24))
