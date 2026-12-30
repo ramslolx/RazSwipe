@@ -27,12 +27,25 @@ jobs:
           enum Kind { case photo }
           SWIFT
           sed -n '/^struct Deck:/,/^struct Ring:/p' RazSwipe.swift | sed '$d' >> ProgressTest.swift
+          sed -n '/^enum CropMath {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum Vocabulary {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           cat >> ProgressTest.swift <<'SWIFT'
           precondition(Vocabulary.keywords(["car","cityscape"],0).contains("машины"))
           precondition(Vocabulary.keywords(["city"],0).contains("город"))
           precondition(Vocabulary.normalize("  АРТЁМ  ") == "артем")
           precondition(Vocabulary.keywords([],8).contains("собаки"))
+          let legacy = Vocabulary.cleaned("bus " + Vocabulary.dictionary[0].1)
+          precondition(legacy.contains("автобус") && !legacy.contains("такси") && !legacy.contains("машины"))
+          precondition(!Vocabulary.keywords(["sky"],0).contains("закат"))
+          for ratio:CGFloat in [0.01,0.5,1,1.33,1.75,100] {
+              for zoom:CGFloat in [1,2,6] {
+                  for x:CGFloat in [-1,0,0.5,1,2] {
+                      let r = CropMath.rect(CGSize(width:4032,height:3024),ratio,zoom,x,1-x)
+                      precondition(r.minX >= 0 && r.minY >= 0 && r.maxX < 4032.001 && r.maxY < 3024.001)
+                      precondition(abs(r.width/r.height-ratio) < 0.00001)
+                  }
+              }
+          }
           let a = PHAsset(localIdentifier: "a")
           let b = PHAsset(localIdentifier: "b")
           UserDefaults.standard.set(["a","c"], forKey: "seen")
@@ -57,6 +70,13 @@ jobs:
           precondition(Subject.allCases.filter { partial.mask & $0.rawValue != 0 }.map { $0.rawValue } == [4])
           precondition(160*3600 == 576000)
           precondition(4007 - 2275 == 1732)
+          let matcher = IncrementalSearch()
+          matcher.terms = [("кот",["кот"]),("город май",["город","май"])]
+          matcher.positions["a"] = 0
+          matcher.update("a",Finding(mask:0,words:"котлета город майка",modified:1))
+          precondition(matcher.hits.isEmpty)
+          matcher.update("a",Finding(mask:0,words:"кот город май",modified:2))
+          precondition(matcher.hits.count == 2)
           let engine = IncrementalSearch()
           engine.terms = [("машины",["машины"])]
           for page in 0..<300 {
@@ -83,9 +103,9 @@ jobs:
         run: |
           xcrun lipo Payload/RazSwipe.app/RazSwipe -verify_arch arm64
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 1.beta1
+      - name: Publish RazSwipe 1.beta2
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v1.beta1 >/dev/null 2>&1; then exit 0; fi
-          gh release create v1.beta1 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta1" --notes "iPhone · iOS 16+. Подборки людей и питомцев, поиск похожих кадров по образцам, повторное получение миниатюр и изменения фоновых задач. Изменения применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v1.beta2 >/dev/null 2>&1; then exit 0; fi
+          gh release create v1.beta2 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta2" --notes "iPhone · iOS 16+. Обрезка фото, поиск по словам и датам, тренировка на ваших кадрах. Персональные подборки убраны. Обрезка сохраняется отдельно сразу. Решения по свайпам применяются при выходе. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
