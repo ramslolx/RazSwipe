@@ -1,6 +1,9 @@
 import SwiftUI
 import Photos
 import Vision
+import PhotosUI
+import SQLite3
+import Combine
 import Contacts
 import ContactsUI
 import BackgroundTasks
@@ -118,14 +121,14 @@ enum Subject: Int, CaseIterable {
         case .dog: return "Собаки"
         }
     }
-    static func classify(_ asset: PHAsset) -> Finding? {
+    static func classify(_ asset: PHAsset, background: Bool) -> Finding? {
         let opts = PHImageRequestOptions()
         opts.isSynchronous = true
         opts.isNetworkAccessAllowed = false
         opts.resizeMode = .fast
         opts.deliveryMode = .highQualityFormat
         var image: UIImage?
-        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 560, height: 560),
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 448, height: 448),
             contentMode: .aspectFit, options: opts) { value, _ in image = value }
         guard let image, let cg = image.cgImage else { return nil }
         let orientation: CGImagePropertyOrientation
@@ -142,10 +145,10 @@ enum Subject: Int, CaseIterable {
         let faces = VNDetectFaceRectanglesRequest()
         let pets = VNRecognizeAnimalsRequest()
         let tags = VNClassifyImageRequest()
-        for request in [tags, pets, faces] as [VNRequest] { request.usesCPUOnly = true }
+        for request in [tags, pets, faces] as [VNRequest] { request.usesCPUOnly = background }
         do {
             try VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([faces, pets, tags])
-        } catch { return nil }
+        } catch { failure("vision",error); return nil }
         let count = faces.results?.count ?? 0
         var mask = count > 1 ? Subject.group.rawValue : (count == 1 ? Subject.person.rawValue : 0)
         for observation in pets.results ?? [] {
@@ -154,7 +157,18 @@ enum Subject: Int, CaseIterable {
             if label.identifier.lowercased() == "dog" { mask |= Subject.dog.rawValue }
         }
         let labels = (tags.results ?? []).prefix(18).filter { $0.confidence > 0.12 }.map(\.identifier)
-        return Finding(mask: mask, words: Vocabulary.keywords(labels, mask), modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
+        var words = Vocabulary.keywords(labels, mask)
+        if labels.isEmpty || labels.contains(where: { ["text","document","paper","receipt"].contains($0) }) || asset.mediaSubtypes.contains(.photoScreenshot) {
+            let text = VNRecognizeTextRequest()
+            text.recognitionLevel = .accurate
+            text.recognitionLanguages = ["ru-RU","en-US"]
+            text.usesLanguageCorrection = false
+            text.usesCPUOnly = background
+            try? VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:]).perform([text])
+            let lines = (text.results ?? []).prefix(14).compactMap { $0.topCandidates(1).first?.string }
+            words += " " + Vocabulary.normalize(String(lines.joined(separator:" ").prefix(480)))
+        }
+        return Finding(mask: mask, words: words, modified: asset.modificationDate?.timeIntervalSince1970 ?? 0)
     }
 }
 
@@ -203,9 +217,101 @@ enum Vocabulary {
     }
 }
 
+
+final class ScanDB {
+    private var db: OpaquePointer?
+    private let lock = NSLock()
+    static let shared = ScanDB()
+    private init() {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        guard sqlite3_open(root.appendingPathComponent("media06.sqlite").path, &db) == SQLITE_OK else { return }
+        sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,mask INTEGER,words TEXT,stamp REAL)", nil,nil,nil)
+    }
+    func read() -> [String:Finding] {
+        lock.lock()
+        defer { lock.unlock() }
+        var result = [String:Finding]()
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db,"SELECT id,mask,words,stamp FROM media",-1,&stmt,nil) == SQLITE_OK else { return result }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let id = String(cString:sqlite3_column_text(stmt,0))
+            result[id] = Finding(mask:Int(sqlite3_column_int(stmt,1)),words:String(cString:sqlite3_column_text(stmt,2)),modified:sqlite3_column_double(stmt,3))
+        }
+        return result
+    }
+    @discardableResult func save(_ items: [String:Finding]) -> Bool {
+        guard !items.isEmpty else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO media VALUES(?,?,?,?)",-1,&stmt,nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_exec(db,"BEGIN IMMEDIATE",nil,nil,nil) == SQLITE_OK else { return false }
+        let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (id,f) in items {
+            sqlite3_reset(stmt)
+            sqlite3_bind_text(stmt,1,id,-1,copy)
+            sqlite3_bind_int(stmt,2,Int32(f.mask))
+            sqlite3_bind_text(stmt,3,f.words,-1,copy)
+            sqlite3_bind_double(stmt,4,f.modified)
+            if sqlite3_step(stmt) != SQLITE_DONE { sqlite3_exec(db,"ROLLBACK",nil,nil,nil); return false }
+        }
+        if sqlite3_exec(db,"COMMIT",nil,nil,nil) == SQLITE_OK { return true }
+        sqlite3_exec(db,"ROLLBACK",nil,nil,nil)
+        return false
+    }
+}
+
+final class IncrementalSearch {
+    let queue = DispatchQueue(label:"RazSwipe.results",qos:.userInitiated)
+    var hits = [String:IndexSet]()
+    var subjects = [Int:IndexSet]()
+    var positions = [String:Int]()
+    var terms = [(String,[String])]()
+    var albums = [String:String]()
+    var base = [String:String]()
+    func reset(_ source: [PHAsset], _ catalog: LibraryIndex, _ names: [String:String], _ queries: [String]) {
+        hits.removeAll()
+        subjects.removeAll()
+        positions.removeAll()
+        base.removeAll()
+        terms = queries.map { ($0,Vocabulary.normalize($0).split(separator:" ").map(String.init)) }
+        albums = Dictionary(uniqueKeysWithValues:catalog.albums.map { album in
+            (album.localIdentifier,Vocabulary.normalize((album.localizedTitle ?? "")+" "+(names["a"+album.localIdentifier] ?? "")))
+        })
+        for (i,item) in source.enumerated() {
+            let id = item.localIdentifier
+            positions[id] = i
+            var words = item.isFavorite ? " избранное " : " "
+            words += catalog.types[id]?.title.lowercased() ?? ""
+            for album in catalog.membership[id] ?? [] { words += " " + (albums[album] ?? "") }
+            base[id] = words
+        }
+    }
+    func update(_ id: String, _ entry: Finding?) {
+        guard let i = positions[id] else { return }
+        for subject in Subject.allCases {
+            if (entry?.mask ?? 0) & subject.rawValue != 0 { subjects[subject.rawValue,default:IndexSet()].insert(i) }
+            else { subjects[subject.rawValue]?.remove(i) }
+        }
+        let words = (entry?.words ?? "") + (base[id] ?? "")
+        for (term,parts) in terms {
+            if !parts.isEmpty && parts.allSatisfy({ words.contains($0) }) { hits[term,default:IndexSet()].insert(i) }
+            else { hits[term]?.remove(i) }
+        }
+    }
+}
+
 @MainActor final class ScannerStore: ObservableObject {
     static let shared = ScannerStore()
-    @Published var entries = [String: Finding]()
+    private(set) var entries = [String: Finding]()
+    let updates = PassthroughSubject<[String:Finding], Never>()
+    @Published var storageError = false
+    var resume = UserDefaults.standard.bool(forKey:"resume06") {
+        didSet { UserDefaults.standard.set(resume,forKey:"resume06") }
+    }
     @Published var running = false
     @Published var count = 0
     @Published var total = 0
@@ -219,8 +325,12 @@ enum Vocabulary {
     private var generation = UUID()
     private static let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("vision05.json")
     private init() {
-        if let data = try? Data(contentsOf: Self.file),
-           let saved = try? JSONDecoder().decode([String: Finding].self, from: data) { entries = saved }
+        entries = ScanDB.shared.read()
+        if entries.isEmpty, let data = try? Data(contentsOf: Self.file),
+           let saved = try? JSONDecoder().decode([String: Finding].self, from: data) {
+            entries = saved
+            ScanDB.shared.save(saved)
+        }
         if #available(iOS 26.0, *) {
             registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
                 Task { @MainActor in
@@ -231,7 +341,8 @@ enum Vocabulary {
                     self.continuous = job
                     job.progress.totalUnitCount = Int64(max(1,self.total))
                     job.progress.completedUnitCount = Int64(self.count)
-                    job.expirationHandler = { Task { @MainActor in self.stop() } }
+                    trace("background granted")
+                    job.expirationHandler = { Task { @MainActor in self.stop(automatic: true) } }
                     self.endTicket()
                 }
             }
@@ -244,22 +355,25 @@ enum Vocabulary {
         guard running, continuous == nil, ticket == .invalid else { return }
         ticket = UIApplication.shared.beginBackgroundTask(withName: "RazSwipe Vision") {
             Task { @MainActor in
-                if self.continuous == nil && UIApplication.shared.applicationState != .active { self.stop() }
+                if self.continuous == nil && UIApplication.shared.applicationState != .active { self.stop(automatic: true) }
                 self.endTicket()
             }
         }
     }
     func finish(_ success: Bool) {
+        if #available(iOS 26.0, *), registered && continuous == nil { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
         continuous?.setTaskCompleted(success: success)
         continuous = nil
         endTicket()
         running = false
         worker = nil
     }
-    func stop() {
+    func stop(automatic: Bool = false) {
+        trace("scan stop automatic=\(automatic) count=\(count)/\(total)")
+        resume = automatic
         generation = UUID()
         worker?.cancel()
-        paused = true
+        paused = !automatic
         finish(false)
     }
     func start(_ assets: [PHAsset]) {
@@ -269,54 +383,150 @@ enum Vocabulary {
         paused = false
         total = assets.count
         missed = 0
-        let todo = assets.filter { entries[$0.localIdentifier]?.modified != ($0.modificationDate?.timeIntervalSince1970 ?? 0) }
+        let todo = assets.filter { entries[$0.localIdentifier] == nil || entries[$0.localIdentifier]?.modified != ($0.modificationDate?.timeIntervalSince1970 ?? 0) }
         count = total - todo.count
+        trace("scan start total=\(total) cached=\(count)")
+        resume = !todo.isEmpty
         guard !todo.isEmpty else { return }
         running = true
         if #available(iOS 26.0, *), registered {
             let req = BGContinuedProcessingTaskRequest(identifier: identifier, title: "RazSwipe", subtitle: "Поиск объектов")
-            req.strategy = .fail
-            try? BGTaskScheduler.shared.submit(req)
+            req.strategy = .queue
+            do { try BGTaskScheduler.shared.submit(req); trace("background requested") } catch { failure("background submit",error) }
         }
-        let url = Self.file
-        let initial = entries
         worker = Task.detached(priority: .utility) { [weak self] in
-            var data = initial
+            var batch = [String:Finding]()
             var skipped = 0
             var last = Date()
-            var saved = Date()
+            defer { ScanDB.shared.save(batch) }
             for (i,asset) in todo.enumerated() {
                 if Task.isCancelled { return }
-                if let result = autoreleasepool(invoking: { Subject.classify(asset) }) {
-                    data[asset.localIdentifier] = result
+                let bg = await MainActor.run { UIApplication.shared.applicationState != .active }
+                if let result = autoreleasepool(invoking: { Subject.classify(asset,background:bg) }) {
+                    batch[asset.localIdentifier] = result
                 } else { skipped += 1 }
                 let final = i+1 == todo.count
-                if final || Date().timeIntervalSince(last) > 1 {
-                    guard !Task.isCancelled else { return }
-                    await self?.publish(data, token, todo.count-i-1, skipped)
+                if final || batch.count >= 96 || Date().timeIntervalSince(last) > 1.2 || i == 0 {
+                    let ok = ScanDB.shared.save(batch)
+                    await self?.publish(batch,token,todo.count-i-1,skipped,ok)
+                    batch = [:]
                     last = Date()
-                }
-                if final || Date().timeIntervalSince(saved) > 8 {
-                    if !Task.isCancelled, let blob = try? JSONEncoder().encode(data) {
-                        try? blob.write(to: url, options: .atomic)
-                    }
-                    saved = Date()
                 }
             }
             await self?.completed(token)
         }
     }
-    func publish(_ data: [String:Finding], _ token: UUID, _ left: Int, _ unavailable: Int) {
+    func publish(_ data: [String:Finding], _ token: UUID, _ left: Int, _ unavailable: Int, _ ok: Bool) {
         guard generation == token else { return }
-        entries = data
+        if !ok { storageError = true }
+        for (id,finding) in data { entries[id] = finding }
         count = total - left
         missed = unavailable
+        trace("scan \(count)/\(total) missing=\(missed) batch=\(data.count) db=\(ok)")
+        if !data.isEmpty { updates.send(data) }
         if #available(iOS 26.0, *), let job = continuous as? BGContinuedProcessingTask {
             job.progress.completedUnitCount = Int64(count)
         }
     }
     func completed(_ token: UUID) {
-        if generation == token { finish(true) }
+        if generation == token { trace("scan complete"); resume = false; finish(true) }
+    }
+}
+
+
+final class Diagnostics: ObservableObject {
+    static let shared = Diagnostics()
+    private let lock = NSLock()
+    private var writer: FileHandle?
+    private let clock = ISO8601DateFormatter()
+    private let folder = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Diagnostics")
+    @Published private(set) var active = false
+    @Published private(set) var files = [URL]()
+    @Published var warning = ""
+    private init() {
+        clock.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
+        try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        refresh()
+    }
+    private func refresh() {
+        files = ((try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "txt" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+    @MainActor func start() {
+        guard !active else { return }
+        warning = ""
+        let name = "RazSwipe-0.6-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let url = folder.appendingPathComponent(name)
+        do {
+            try Data().write(to:url,options:.withoutOverwriting)
+            let file = try FileHandle(forWritingTo:url)
+            lock.lock()
+            writer = file
+            lock.unlock()
+            active = true
+            write("START RazSwipe 0.6 iOS \(UIDevice.current.systemVersion)")
+            let scan = ScannerStore.shared
+            write("scan running=\(scan.running) count=\(scan.count)/\(scan.total) missing=\(scan.missed)")
+        } catch { warning = "Не удалось создать журнал. Проверьте свободное место." }
+    }
+    func write(_ message:String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let file = writer else { return }
+        do {
+            try file.write(contentsOf:Data((clock.string(from:Date()) + " " + message + "\n").utf8))
+        } catch {
+            writer = nil
+            try? file.close()
+            DispatchQueue.main.async {
+                self.active = false
+                self.warning = "Запись прервана. Проверьте свободное место."
+                self.refresh()
+            }
+        }
+    }
+    func stop() {
+        write("STOP")
+        lock.lock()
+        let file = writer
+        writer = nil
+        lock.unlock()
+        try? file?.synchronize()
+        try? file?.close()
+        active = false
+        refresh()
+    }
+    func remove(_ url: URL) {
+        guard files.contains(url) else { return }
+        do { try FileManager.default.removeItem(at:url); refresh() }
+        catch { warning = "Не удалось удалить журнал." }
+    }
+}
+
+func trace(_ message: String) { Diagnostics.shared.write(message) }
+func failure(_ operation:String, _ error: Error?) {
+    let code = error.map { ($0 as NSError).domain + " " + String(($0 as NSError).code) } ?? "unknown"
+    trace("ERROR \(operation) \(code)")
+}
+
+struct DiagnosticSection: View {
+    @ObservedObject var journal = Diagnostics.shared
+    var body: some View {
+        Section {
+            Toggle("Запись действий и ошибок", isOn:Binding(get:{journal.active},set:{ enabled in
+                if enabled { journal.start() } else { journal.stop() }
+            }))
+            if journal.active {
+                Button("Остановить и сохранить журнал") { journal.stop() }
+            }
+            if !journal.warning.isEmpty { Text(journal.warning).foregroundStyle(.red) }
+            ForEach(journal.files,id:\.self) { file in
+                ShareLink(item:file) {
+                    Label(file.lastPathComponent,systemImage:"square.and.arrow.up").font(.caption)
+                }.swipeActions { Button("Удалить",role:.destructive) { journal.remove(file) } }
+            }
+        } header: { Text("Диагностика") }
+        footer: { Text("Записываются события RazSwipe, время, счётчики и коды ошибок. Без фото, имён и текста поиска. После остановки нажмите файл и выберите «Сохранить в Файлы».") }
     }
 }
 
@@ -451,12 +661,16 @@ struct LibraryIndex {
     }
 }
 
+final class Feed: ObservableObject {
+    let stream = PassthroughSubject<Deck,Never>()
+    func send(_ value: Deck) { stream.send(value) }
+}
 struct Home: View {
     @StateObject private var prefs = Preferences()
     @ObservedObject private var scan = ScannerStore.shared
     @Environment(\.accessibilityReduceMotion) var reduce
-    @State private var input = ""
-    @State private var query = ""
+    @SceneStorage("input06") private var input = ""
+    @SceneStorage("query06") private var query = ""
     @State private var results = [Deck]()
     @State private var people = [Deck]()
     @State private var picking = false
@@ -474,59 +688,56 @@ struct Home: View {
         }
     }
     var animation: Animation? { reduce ? nil : .spring(response: 0.35, dampingFraction: 0.87) }
-    func refreshResults() {
+    @State private var engine = IncrementalSearch()
+    @StateObject private var additions = Feed()
+    func refreshResults(_ batch: [String:Finding]? = nil) {
         let terms = Array(Set(prefs.recent + (query.isEmpty ? [] : [query])))
         let source = photos
         let catalog = index
-        let map = scan.entries
         let names = prefs.names
-        let token = UUID()
-        searchID = token
+        if batch == nil { searchID = UUID() }
+        let token = searchID
         let subjects = showSubjects
         guard !terms.isEmpty || subjects else { results = []; return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let albumWords = Dictionary(uniqueKeysWithValues: catalog.albums.map { album in
-                (album.localIdentifier, Vocabulary.normalize((album.localizedTitle ?? "") + " " + (names["a"+album.localIdentifier] ?? "")))
-            })
-            var hits = [String:[PHAsset]]()
-            let tokens = terms.map { ($0,Vocabulary.normalize($0).split(separator: " ").map(String.init)) }
-            var sets = [Int:[PHAsset]]()
-            for item in source {
-                let id = item.localIdentifier
-                let entry = map[id]
-                if subjects {
-                    for subject in Subject.allCases where (entry?.mask ?? 0) & subject.rawValue != 0 {
-                        sets[subject.rawValue, default: []].append(item)
-                    }
-                }
-                if terms.isEmpty { continue }
-                var words = entry?.words ?? ""
-                if item.isFavorite { words += " избранное" }
-                words += " " + (catalog.types[id]?.title.lowercased() ?? "")
-                for album in catalog.membership[id] ?? [] { words += " " + (albumWords[album] ?? "") }
-                for (term,parts) in tokens where !parts.isEmpty && parts.allSatisfy({ words.contains($0) }) {
-                    hits[term,default:[]].append(item)
-                }
+        let initial = batch == nil ? scan.entries : [:]
+        let search = engine
+        let opened = deck?.key
+        search.queue.async {
+            if let batch {
+                for (id,finding) in batch { search.update(id,finding) }
+            } else {
+                search.reset(source,catalog,names,terms)
+                for asset in source { search.update(asset.localIdentifier,initial[asset.localIdentifier]) }
             }
-            let found = terms.map { catalog.history.make("q"+$0, $0, hits[$0] ?? []) }
-            let classified = Subject.allCases.map { catalog.history.make($0.key,$0.title,sets[$0.rawValue] ?? []) }.filter { $0.total > 0 }
+            let found = terms.map { term in
+                catalog.history.make("q"+term,term,(search.hits[term] ?? IndexSet()).map { source[$0] })
+            }
+            let classified = Subject.allCases.map { subject in
+                catalog.history.make(subject.key,subject.title,(search.subjects[subject.rawValue] ?? IndexSet()).map { source[$0] })
+            }.filter { $0.total > 0 }
             DispatchQueue.main.async {
                 guard token == searchID else { return }
+                trace("search results sets=\(found.count) matches=\(found.reduce(0) { $0 + $1.total })")
                 results = found
                 people = classified
+                if let opened, opened == deck?.key, let latest = (found+classified).first(where: { $0.key == opened }) {
+                    additions.send(latest)
+                }
             }
         }
     }
     @State private var searchID = UUID()
 
     func search() {
+        trace("search submitted")
         typing = false
         let term = input.trimmingCharacters(in: .whitespacesAndNewlines)
         query = Vocabulary.normalize(term).isEmpty ? "" : term
-        if !query.isEmpty { scan.start(photos) }
+        if !query.isEmpty && !scan.paused { scan.start(photos) }
         refreshResults()
     }
     func open(_ item: Deck) {
+        trace("open section=\(item.key.prefix(1)) remaining=\(item.photos.count)")
         guard !item.photos.isEmpty else { return }
         if item.key.hasPrefix("q") {
             prefs.recent = [item.title] + prefs.recent.filter { Vocabulary.normalize($0) != Vocabulary.normalize(item.title) }
@@ -556,6 +767,7 @@ struct Home: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 } else { Text(scan.running ? "Ищу совпадения…" : "Совпадений нет").foregroundStyle(.secondary) }
             }
+            if scan.storageError { Text("Не удалось сохранить индекс. Проверьте свободное место.").font(.caption) }
             if scan.running || scan.paused || scan.missed > 0 {
                 HStack {
                     VStack(alignment: .leading) {
@@ -576,20 +788,25 @@ struct Home: View {
             settings.tabItem { Label("Настройки", systemImage:"gearshape.fill") }.tag(1)
         }
         .onAppear { reload() }
+        .onChange(of: homeTab) { trace("tab \($0)") }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)) { _ in trace("WARN memory pressure") }
         .onChange(of: phase) { value in
-            if value == .background { scan.background() }
+            trace("phase \(value)")
+            if value == .inactive || value == .background { scan.background() }
             if value == .active {
                 scan.endTicket()
-                if !scan.running && !scan.paused || PHPhotoLibrary.authorizationStatus(for: .readWrite) != status { reload() }
+                if PHPhotoLibrary.authorizationStatus(for: .readWrite) != status { reload() }
+                else if scan.resume && !scan.running { scan.start(photos) }
             }
         }
-        .onChange(of: scan.count) { _ in if deck == nil { refreshResults() } }
-        .onChange(of: scan.running) { _ in refreshResults() }
+        .onReceive(scan.updates) { batch in refreshResults(batch) }
         .onChange(of: showSubjects) { open in
             if open { scan.start(photos); refreshResults() }
         }
         .onChange(of: prefs.recent) { _ in refreshResults() }
-        .onChange(of: prefs.names) { _ in refreshResults() }
+        .onChange(of: prefs.names) { _ in trace("contact link changed"); refreshResults() }
+        .onChange(of:prefs.hidden) { _ in trace("layout visibility") }
+        .onChange(of:prefs.order) { _ in trace("layout order") }
         .sheet(isPresented: $picking) {
             ContactChooser { name in
                 if !name.isEmpty { prefs.names[selectedAlbum] = name }
@@ -598,6 +815,7 @@ struct Home: View {
         }
         .alert("Сбросить историю просмотра?", isPresented: $reset) {
             Button("Сбросить", role: .destructive) {
+                trace("history reset")
                 History.removed = [:]
                 UserDefaults.standard.removeObject(forKey: "seen")
                 reload()
@@ -627,11 +845,12 @@ struct Home: View {
                     NavigationLink("Имена в альбомах") { contacts }
                     Button("Начать просмотр заново") { reset = true }
                 }
+                DiagnosticSection()
                 Section {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"0.5")
+                    LabeledContent("Версия",value:"0.6")
                 }
             }.navigationTitle("Настройки")
         }
@@ -679,6 +898,7 @@ struct Home: View {
         guard deck == nil else { return }
         let token = UUID()
         generation = token
+        trace("library reload")
         status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             loading = false
@@ -705,12 +925,13 @@ struct Home: View {
             let sections = catalog.history.months(items)
             DispatchQueue.main.async {
                 guard generation == token else { return }
+                trace("library loaded \(items.count)")
                 index = catalog
                 photos = items
                 months = sections
                 loading = false
                 refreshResults()
-                if (showSubjects || !query.isEmpty || !prefs.recent.isEmpty) && !scan.paused { scan.start(items) }
+                if (scan.resume || showSubjects || !query.isEmpty || !prefs.recent.isEmpty) && !scan.paused { scan.start(items) }
             }
         }
     }
@@ -753,7 +974,7 @@ struct Home: View {
             }
             .navigationTitle("RazSwipe")
             .toolbar { Button { reload() } label: { Label("Обновить", systemImage: "arrow.clockwise") }.disabled(loading) }
-            .fullScreenCover(item: $deck, onDismiss: { reload() }) { Review(deck: $0, index: index) }
+            .fullScreenCover(item: $deck, onDismiss: { reload() }) { Review(deck: $0, index: index, feed: additions) }
         }
     }
 
@@ -779,7 +1000,7 @@ struct Home: View {
     func panel(_ title: String, icon: String, open: Binding<Bool>, groups: [Deck], subjects: Bool = false) -> some View {
         VStack(spacing: 10) {
             HStack {
-                Button { withAnimation(animation) { open.wrappedValue.toggle() } } label: {
+                Button { trace("panel \(title) open=\(!open.wrappedValue)"); withAnimation(animation) { open.wrappedValue.toggle() } } label: {
                     HStack {
                         Label(title, systemImage: icon).font(.headline)
                         Spacer()
@@ -789,7 +1010,7 @@ struct Home: View {
                 }.buttonStyle(.plain)
                 if title == "Ранее искали" {
                     Button(role:.destructive) {
-                        if !prefs.recent.isEmpty { withAnimation(animation) { prefs.recent.removeFirst() } }
+                        if !prefs.recent.isEmpty { withAnimation(animation) { trace("recent remove"); prefs.recent.removeFirst() } }
                     } label: { Image(systemName:"trash").frame(width:40,height:44) }
                     .accessibilityLabel("Убрать последний запрос")
                 }
@@ -924,8 +1145,9 @@ struct Decision {
 }
 
 struct Review: View {
-    let deck: Deck
+    @State var deck: Deck
     let index: LibraryIndex
+    let feed: Feed
     @Environment(\.dismiss) var dismiss
     @State private var choices = [Decision]()
     @State private var ready: String?
@@ -982,6 +1204,7 @@ struct Review: View {
         guard let asset = current, ready == asset.localIdentifier, !busy else { return }
         ready = nil
         choices.append(decision)
+        trace("record \(decision.pick.rawValue) position=\(choices.count) newAlbum=\(decision.newName != nil)")
         selecting = false
     }
     func choose(_ pick: Pick) {
@@ -990,11 +1213,13 @@ struct Review: View {
             error = "iOS не разрешает это действие для этого файла."
             return
         }
+        trace("choose \(pick.rawValue)")
         if pick == .album { newName = ""; selecting = true }
         else { record(Decision(pick: pick)) }
     }
     func apply() {
         guard !busy else { return }
+        trace("exit decisions=\(choices.count)")
         if choices.isEmpty { dismiss(); return }
         busy = true
         let pairs = Array(zip(queue, choices))
@@ -1042,9 +1267,10 @@ struct Review: View {
                 if !trash.isEmpty { History.removed = removed }
                 var seen = Set(UserDefaults.standard.stringArray(forKey: "seen") ?? [])
                 seen.formUnion(pairs.map { $0.0.localIdentifier })
+                trace("saved trash=\(trash.count) stars=\(stars.count)")
                 UserDefaults.standard.set(Array(seen), forKey: "seen")
                 dismiss()
-            } catch { self.error = error.localizedDescription }
+            } catch { failure("photo changes",error); self.error = error.localizedDescription }
         }
     }
 
@@ -1083,7 +1309,7 @@ struct Review: View {
     var controls: some View {
         HStack(spacing: 2) {
             ForEach(Pick.allCases, id: \.self) { p in
-                Button { choose(p) } label: {
+                Button { trace("action button"); choose(p) } label: {
                     VStack(spacing: 5) {
                         Image(systemName: p.icon).font(.title3).frame(width: 48, height: 48)
                             .background(p.color.opacity(0.14), in: Circle())
@@ -1110,6 +1336,7 @@ struct Review: View {
                         if allowed.insert(kind).inserted { lastSelection = allowed; rebuild() }
                     }
                     ready = nil
+                    trace("undo")
                     _ = choices.popLast()
                 } label: {
                     Image(systemName: "arrow.uturn.backward").frame(width: 50, height: 44)
@@ -1140,9 +1367,11 @@ struct Review: View {
                         }.font(.caption.bold())
                     }.fixedSize(horizontal: false, vertical: true)
                 }
-                Card(asset: asset, kind: index.types[asset.localIdentifier] ?? .photo,
+                Card(next: choices.count + 1 < queue.count ? queue[choices.count + 1] : nil, asset: asset, kind: index.types[asset.localIdentifier] ?? .photo,
                      active: !filters && !selecting && !busy && phase == .active,
-                     muted: $muted, ready: $ready, choose: choose).id(asset.localIdentifier)
+                     muted: $muted, ready: $ready, choose: { pick in
+                        if current?.localIdentifier == asset.localIdentifier && !selecting && !filters { choose(pick) }
+                     }).id(asset.localIdentifier)
             } else {
                 Spacer()
                 if choices.count < deck.photos.count {
@@ -1168,14 +1397,26 @@ struct Review: View {
                 rebuild()
             }
         }
-        .onChange(of: random) { _ in rebuild() }
+        .onReceive(feed.stream) { updated in
+            guard updated.key == deck.key, !busy else { return }
+            let known = Set(deck.photos.map(\.localIdentifier))
+            var more = updated.photos.filter { !known.contains($0.localIdentifier) && allowed.contains(index.types[$0.localIdentifier] ?? .photo) }
+            if random { more.shuffle() }
+            queue.append(contentsOf: more)
+            deck = updated
+        }
+        .onChange(of: random) { trace("random=\($0)"); rebuild() }
+        .onChange(of: filters) { trace("filters open=\($0)") }
+        .onChange(of: allowed) { trace("filters count=\($0.count)") }
+        .onChange(of: selecting) { trace("albums open=\($0)") }
+        .onChange(of: error) { if !$0.isEmpty { trace("ERROR review action") } }
         .sheet(isPresented: $filters, onDismiss: {
             if lastSelection != allowed { rebuild(); lastSelection = allowed }
         }) { filterSheet }
         .sheet(isPresented: $selecting) { albumSheet }
         .alert("Изменения не сохранены", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) {
             Button("Вернуться к просмотру", role: .cancel) {}
-            Button("Выйти без сохранения", role: .destructive) { dismiss() }
+            Button("Выйти без сохранения", role: .destructive) { trace("discard"); dismiss() }
         } message: { Text(error) }
     }
 }
@@ -1231,7 +1472,89 @@ struct AnimatedFrame: View {
     }
 }
 
+
+struct MovieBar: View {
+    let player: AVPlayer
+    @Binding var paused: Bool
+    @Binding var muted: Bool
+    @Binding var seeking: Bool
+    let sync: () -> Void
+    @State private var seconds = 0.0
+    @State private var duration = 0.0
+    @State private var revision = UUID()
+    func stamp(_ value: Double) -> String {
+        String(format:"%d:%02d",Int(value)/60,Int(value)%60)
+    }
+    func sample() {
+        guard !seeking else { return }
+        let length = player.currentItem?.duration.seconds ?? 0
+        if length.isFinite && length > 0 { duration = length }
+        let t = player.currentTime().seconds
+        if t.isFinite { seconds = max(0,min(duration,t)) }
+    }
+    var body: some View {
+        HStack(spacing: 8) {
+            Button { paused.toggle(); trace("paused=\(paused)"); sync() } label: {
+                Image(systemName: paused ? "play.fill" : "pause.fill").frame(width:36,height:44)
+            }.accessibilityLabel(paused ? "Играть" : "Пауза")
+            Text(stamp(seconds))
+            Slider(value:$seconds, in:0...max(0.01,duration),onEditingChanged: { dragging in
+                let token = UUID()
+                revision = token
+                if dragging {
+                    seeking = true
+                    player.pause()
+                } else {
+                    trace("seek seconds=\(Int(seconds))")
+                    player.seek(to:CMTime(seconds:seconds,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero) { _ in
+                        DispatchQueue.main.async {
+                            guard revision == token else { return }
+                            seeking = false
+                        }
+                    }
+                }
+            }).disabled(duration <= 0).accessibilityLabel("Перемотка")
+            Text(stamp(duration))
+            Button { muted.toggle() } label: {
+                Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width:36,height:44)
+            }.accessibilityLabel(muted ? "Включить звук" : "Выключить звук")
+        }.font(.caption.monospacedDigit()).padding(.horizontal,6)
+        .background(.thinMaterial,in:Capsule())
+        .onAppear { sample() }
+        .onReceive(Timer.publish(every:0.25,on:.main,in:.common).autoconnect()) { _ in sample() }
+    }
+}
+
+struct MotionPhoto: UIViewRepresentable {
+    let source: PHLivePhoto
+    func makeUIView(context: Context) -> PHLivePhotoView {
+        let v = PHLivePhotoView()
+        v.contentMode = .scaleAspectFit
+        v.isUserInteractionEnabled = false
+        v.livePhoto = source
+        v.isMuted = false
+        try? AVAudioSession.sharedInstance().setCategory(.playback, options:[.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        v.startPlayback(with:.full)
+        return v
+    }
+    func updateUIView(_ uiView: PHLivePhotoView, context: Context) {}
+    static func dismantleUIView(_ uiView: PHLivePhotoView, coordinator: ()) {
+        uiView.stopPlayback()
+        uiView.livePhoto = nil
+    }
+}
+
+extension PHAsset {
+    func fitted(_ bounds: CGSize) -> CGSize {
+        let ratio = CGFloat(max(1,pixelWidth)) / CGFloat(max(1,pixelHeight))
+        let w = max(1,min(bounds.width,bounds.height*ratio))
+        return CGSize(width:w,height:max(1,w/ratio))
+    }
+}
+
 struct Card: View {
+    let next: PHAsset?
     let asset: PHAsset
     let kind: Kind
     let active: Bool
@@ -1246,7 +1569,7 @@ struct Card: View {
     func syncPlayback() {
         guard let player else { return }
         player.isMuted = muted
-        if active && visible && !paused {
+        if active && visible && !paused && !seeking {
             if !muted {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
             }
@@ -1269,6 +1592,7 @@ struct Card: View {
                         guard token == key else { return }
                         if item.status == .readyToPlay { ready = asset.localIdentifier }
                         if item.status == .failed {
+                            failure("player",item.error)
                             player?.pause()
                             player = nil
                             ready = nil
@@ -1303,6 +1627,7 @@ struct Card: View {
     @GestureState private var delta = CGSize.zero
 
     func load() {
+        trace("media load kind=\(kind.rawValue) size=\(asset.pixelWidth)x\(asset.pixelHeight) live=\(isLive)")
         failed = false
         let key = UUID()
         token = key
@@ -1321,51 +1646,146 @@ struct Card: View {
             }
         }
     }
-    var body: some View {
+    @State private var seeking = false
+    @State private var live: PHLivePhoto?
+    @State private var liveID: PHImageRequestID?
+    @State private var liveFailed = false
+    @GestureState private var held = false
+    @State private var exitOffset = CGSize.zero
+    @State private var flying = false
+    @Environment(\.accessibilityReduceMotion) var reduce
+    var isLive: Bool { asset.mediaSubtypes.contains(.photoLive) }
+    var offset: CGSize { flying ? exitOffset : delta }
+    func fetchLive() {
+        guard isLive, live == nil, liveID == nil else { return }
+        liveFailed = false
+        let key = token
+        let opts = PHLivePhotoRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        opts.deliveryMode = .highQualityFormat
+        liveID = PHImageManager.default().requestLivePhoto(for:asset,targetSize:CGSize(width:1280,height:1280),contentMode:.aspectFit,options:opts) { value,info in
+            if (info?[PHImageResultIsDegradedKey] as? Bool) == true { return }
+            DispatchQueue.main.async {
+                guard key == token else { return }
+                live = value
+                liveID = nil
+                liveFailed = value == nil
+                if value == nil { failure("live photo",info?[PHImageErrorKey] as? Error) }
+            }
+        }
+    }
+    var hold: some Gesture {
+        LongPressGesture(minimumDuration:0.28,maximumDistance:12)
+            .sequenced(before:DragGesture(minimumDistance:0))
+            .updating($held) { value,state,_ in
+                if isLive, case .second(true,_) = value { state = true }
+            }
+    }
+    var swipe: some Gesture {
+        DragGesture(minimumDistance:4).updating($delta) { v,state,_ in
+            if !held && !flying { state = v.translation }
+        }.onEnded { v in
+            guard loaded, !held, !flying, !holdingLive, active, Pick.progress(v.translation) >= 1 else { return }
+            trace("swipe")
+            let p = Pick.direction(v.translation)
+            if reduce || p == .album { choose(p); return }
+            flying = true
+            exitOffset = v.translation
+            let key = token
+            withAnimation(.easeOut(duration:0.17)) {
+                exitOffset = CGSize(width:p == .star ? v.translation.width : (p == .trash ? -650 : 650),
+                                    height:p == .star ? -950 : v.translation.height)
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.18) {
+                guard key == token, visible else { return }
+                choose(p)
+                flying = false
+                exitOffset = .zero
+            }
+        }
+    }
+    @State private var holdingLive = false
+    @ViewBuilder var front: some View {
         ZStack {
             Color.black
             if let player {
-                Playback(player: player)
+                Playback(player:player)
                 if !loaded { ProgressView().tint(.white) }
             } else if let animation {
-                AnimatedFrame(source: animation, active: active)
+                AnimatedFrame(source:animation, active:active)
             } else if let image {
-                Image(uiImage: image).resizable().scaledToFit()
+                Image(uiImage:image).resizable().scaledToFit()
+                if held && isLive && active {
+                    if let live { MotionPhoto(source:live) }
+                    else if liveFailed { Text("Live Photo недоступно").foregroundStyle(.white).padding().background(.black.opacity(0.7)) }
+                    else { ProgressView().tint(.white) }
+                }
             } else if failed {
                 Button("Загрузить ещё раз") { load() }.buttonStyle(.borderedProminent)
             } else { ProgressView().tint(.white) }
-            if loaded {
-                let p = Pick.direction(delta)
-                let progress = Pick.progress(delta)
-                Label(p.rawValue, systemImage: p.icon).bold().padding().background(p.color, in: Capsule()).foregroundColor(.white)
-                    .opacity(progress).scaleEffect(0.82 + 0.18 * progress)
+            if loaded && !held {
+                let p = Pick.direction(offset)
+                let progress = Pick.progress(offset)
+                Label(p.rawValue,systemImage:p.icon).bold().padding().background(p.color,in:Capsule())
+                    .foregroundStyle(.white).opacity(progress).scaleEffect(0.82+0.18*progress)
             }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 24))
-        .rotationEffect(.degrees(Double(delta.width / 30))).offset(delta)
-        .gesture(DragGesture(minimumDistance: 2).updating($delta) { v, state, _ in state = v.translation }
-            .onEnded { v in if loaded, Pick.progress(v.translation) >= 1 { choose(Pick.direction(v.translation)) } })
-        .overlay(alignment: .bottomTrailing) {
-            if player != nil {
-                HStack(spacing: 10) {
-                    Button { paused.toggle(); syncPlayback() } label: {
-                        Image(systemName: paused ? "play.fill" : "pause.fill").frame(width: 44, height: 44)
-                    }.accessibilityLabel(paused ? "Играть" : "Пауза")
-                    Button { muted.toggle() } label: {
-                        Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 44, height: 44)
-                    }.accessibilityLabel(muted ? "Включить звук" : "Выключить звук")
-                }.foregroundStyle(.white).background(.black.opacity(0.6), in: Capsule()).padding(14)
+        }.overlay(alignment:.topLeading) {
+            if isLive {
+                Label("Live Photo",systemImage:"livephoto").font(.caption.bold()).padding(8)
+                    .foregroundStyle(held ? .yellow : .white).background(.black.opacity(0.55),in:Capsule()).padding(10)
             }
         }
+    }
+    var stack: some View {
+        GeometryReader { geo in
+            let size = asset.fitted(geo.size)
+            let progress = Pick.progress(offset)
+            ZStack {
+                if let next {
+                    let incoming = next.fitted(geo.size)
+                    Cover(photo:next).id(next.localIdentifier)
+                        .frame(width:incoming.width,height:incoming.height)
+                        .clipShape(RoundedRectangle(cornerRadius:20))
+                        .scaleEffect(reduce ? 1 : 0.89+0.11*progress)
+                        .opacity(progress)
+                }
+                front.frame(width:size.width,height:size.height)
+                    .clipShape(RoundedRectangle(cornerRadius:20))
+                    .contentShape(Rectangle())
+                    .rotationEffect(.degrees(reduce ? 0 : Double(offset.width/32)))
+                    .offset(offset)
+                    .gesture(swipe)
+                    .simultaneousGesture(hold)
+            }.frame(width:geo.size.width,height:geo.size.height)
+            .clipped()
+        }
+    }
+    var body: some View {
+        VStack(spacing:6) {
+            stack
+            if let player {
+                MovieBar(player:player,paused:$paused,muted:$muted,seeking:$seeking,sync:syncPlayback)
+            }
+        }
+        .onChange(of:held) { value in
+            if isLive { trace("live held=\(value)") }
+            if value && isLive { holdingLive = true; fetchLive() }
+            else { DispatchQueue.main.async { holdingLive = false } }
+        }
+        .onChange(of:seeking) { _ in syncPlayback() }
         .onChange(of: active) { _ in syncPlayback() }
-        .onChange(of: muted) { _ in syncPlayback() }
+        .onChange(of: failed) { if $0 { trace("ERROR media load") } }
+        .onChange(of: loaded) { if $0 { trace("media ready") } }
+        .onChange(of: muted) { trace("muted=\($0)"); syncPlayback() }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { event in
-            guard let item = event.object as? AVPlayerItem, item === player?.currentItem else { return }
+            guard !seeking, let item = event.object as? AVPlayerItem, item === player?.currentItem else { return }
             player?.seek(to: .zero)
             syncPlayback()
         }
         .onAppear { visible = true; load() }.onDisappear {
             visible = false
+            if let liveID { PHImageManager.default().cancelImageRequest(liveID) }
+            live = nil
             playerStatus?.invalidate()
             player?.pause()
             player = nil
