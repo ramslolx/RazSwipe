@@ -23,6 +23,7 @@ jobs:
         run: |
           cat > ProgressTest.swift <<'SWIFT'
           import Foundation
+          import CoreGraphics
           struct PHAsset { let localIdentifier: String; var creationDate: Date? = nil }
           enum Kind { case photo }
           SWIFT
