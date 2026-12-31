@@ -702,7 +702,7 @@ final class Diagnostics: ObservableObject {
     @MainActor func start() {
         guard !active else { return }
         warning = ""
-        let name = "RazSwipe-1.beta5-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
+        let name = "RazSwipe-1-" + clock.string(from:Date()).replacingOccurrences(of:":",with:"-") + ".txt"
         let url = folder.appendingPathComponent(name)
         do {
             try Data().write(to:url,options:.withoutOverwriting)
@@ -711,7 +711,7 @@ final class Diagnostics: ObservableObject {
             writer = file
             lock.unlock()
             active = true
-            write("START RazSwipe 1.beta5 iOS \(UIDevice.current.systemVersion)")
+            write("START RazSwipe 1 iOS \(UIDevice.current.systemVersion)")
             write("environment cores=\(ProcessInfo.processInfo.activeProcessorCount) thermal=\(ProcessInfo.processInfo.thermalState.rawValue) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
             let scan = ScannerStore.shared
             write(GroupShelf.shared.summary)
@@ -845,6 +845,7 @@ struct PressStyle: ButtonStyle {
 struct LibraryIndex {
     var history = History([])
     var allMedia = Deck(title: "Вся медиатека", photos: [])
+    var assetsByID = [String:PHAsset]()
     var types = [String: Kind]()
     var categories = [Deck]()
     var albums = [PHAssetCollection]()
@@ -852,6 +853,7 @@ struct LibraryIndex {
     var tiles = [Deck]()
     init() {}
     init(_ photos: [PHAsset], options: PHFetchOptions) {
+        assetsByID = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a})
         history = History(photos)
         allMedia = history.make("all", "Вся медиатека", photos)
         let available = Set(photos.map(\.localIdentifier))
@@ -1057,7 +1059,8 @@ enum LocalFaces {
 }
 @MainActor final class GroupShelf:ObservableObject {
     static let shared = GroupShelf()
-    @Published var groups = [NamedGroup]()
+    private(set) var tileRevision = 0
+    @Published var groups = [NamedGroup]() { didSet { tileRevision &+= 1 } }
     @Published var active:UUID?
     @Published var lastID:UUID?
     private var started = Date()
@@ -1085,7 +1088,7 @@ enum LocalFaces {
     }
 
     static let indexID = UUID(uuidString:"72617A53-7769-7065-0000-000000000004")!
-    @Published var clusters = [[String]]()
+    @Published var clusters = [[String]]() { didSet { tileRevision &+= 1 } }
     private let clusterFile = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("clusters4.plist")
     private let nightKey = "com.ramslolx.razswipe.night"
     private var night:BGProcessingTask?
@@ -1484,6 +1487,22 @@ final class HomeScrollMarker:UIView {
     var sizeChange:NSKeyValueObservation?
     var pending:CGFloat?
     static let key = "homeY5"
+    private var latestY:CGFloat?
+    private var flushPending = false
+    private func persistPosition() {
+        guard let y = latestY else { return }
+        latestY = nil
+        UserDefaults.standard.set(Double(y),forKey:Self.key)
+    }
+    private func remember(_ y:CGFloat) {
+        latestY = y
+        guard !flushPending else { return }
+        flushPending = true
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { [weak self] in
+            self?.flushPending = false
+            self?.persistPosition()
+        }
+    }
     func restore() {
         guard let view = scroll,let value = pending,view.bounds.height > 0 else { return }
         guard !view.isTracking && !view.isDragging && !view.isDecelerating else { pending = nil; return }
@@ -1506,9 +1525,7 @@ final class HomeScrollMarker:UIView {
             let y = max(0,view.contentOffset.y + view.adjustedContentInset.top)
             let limit = max(0,view.contentSize.height+view.adjustedContentInset.top+view.adjustedContentInset.bottom-view.bounds.height)
             let value = min(y,limit)
-            if abs(CGFloat(UserDefaults.standard.double(forKey:HomeScrollMarker.key))-value) > 4 || value == 0 {
-                UserDefaults.standard.set(Double(value),forKey:HomeScrollMarker.key)
-            }
+            self.remember(value)
         }
         sizeChange = view.observe(\.contentSize,options:[.new]) { [weak self] _,_ in
             DispatchQueue.main.async { self?.restore() }
@@ -1518,7 +1535,7 @@ final class HomeScrollMarker:UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil { DispatchQueue.main.async { [weak self] in self?.connect() } }
-        else { position = nil; sizeChange = nil; scroll = nil }
+        else { persistPosition(); position = nil; sizeChange = nil; scroll = nil }
     }
 }
 struct RememberHome:UIViewRepresentable {
@@ -1555,6 +1572,30 @@ final class MediaChanges:NSObject,ObservableObject,PHPhotoLibraryChangeObserver 
     }
 }
 
+enum ReviewOutcome {
+    static func cancelled(_ error:Error) -> Bool {
+        let cause = error as NSError
+        return cause.domain == "PHPhotosErrorDomain" && cause.code == 3072
+    }
+}
+
+struct PersonRow: Identifiable {
+    let id:String
+    let ids:[String]
+    static func build(_ clusters:[[String]], groups:[NamedGroup], ignored:Set<String>, exists:(String)->Bool) -> [PersonRow] {
+        var excluded = ignored
+        for group in groups where !group.pet {
+            excluded.formUnion(group.examples)
+            for (key,score) in group.scores where score >= group.threshold && !group.hidden.contains(key) { excluded.insert(key) }
+            for key in group.linked ?? [] where !group.hidden.contains(key) { excluded.insert(key) }
+        }
+        return clusters.compactMap { ids in
+            guard let seed = ids.first, !excluded.contains(seed), exists(seed) else { return nil }
+            return PersonRow(id:seed,ids:ids)
+        }
+    }
+}
+
 struct GroupTiles: View {
     @ObservedObject var shelf = GroupShelf.shared
     let photos:[PHAsset]
@@ -1571,19 +1612,15 @@ struct GroupTiles: View {
     var marked:Set<String> { selectionState.marked }
     @State private var naming = false
     @State private var deleting = false
-    @State private var byID = [String:PHAsset]()
+    var byID:[String:PHAsset] { index.assetsByID }
+    @State private var visibleGroups = [PersonRow]()
     @AppStorage("nightFaces4") private var nightly = false
     @State private var ignored = Set(UserDefaults.standard.stringArray(forKey:"ignored4") ?? [])
     let columns = [GridItem(.flexible()),GridItem(.flexible())]
     var ratio:Double { min(0.99,Double(shelf.progress)/Double(max(1,shelf.total))) }
-    var unnamed:[[String]] {
-        if !expanded && marked.isEmpty { return [] }
-        var known = ignored
-        for g in shelf.groups where !g.pet { known.formUnion(g.examples); known.formUnion(g.selected) }
-        return shelf.clusters.filter { ids in
-            guard let seed = ids.first,byID[seed] != nil else { return false }
-            return !known.contains(seed)
-        }
+    func updateRows() {
+        guard expanded else { visibleGroups = []; return }
+        visibleGroups = PersonRow.build(shelf.clusters, groups:shelf.groups, ignored:ignored) { byID[$0] != nil }
     }
     func add(_ pet:Bool) {
         let n = name.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -1639,11 +1676,11 @@ struct GroupTiles: View {
     func tile(_ key:String,_ title:String,_ cover:String?,_ running:Bool,_ pet:Bool,_ open:@escaping ()->Void) -> some View {
         Color.indigo.opacity(0.16).aspectRatio(1,contentMode:.fit)
             .overlay {
-                if let cover,let a = byID[cover] { Cover(photo:a).id(cover) }
+                if let cover,let a = byID[cover] { Cover(photo:a, compact:true).id(cover) }
                 else { Image(systemName:pet ? "pawprint" : "person").font(.largeTitle) }
             }
             .overlay(alignment:.bottomLeading) {
-                Text(title).lineLimit(1).bold().padding(10).frame(maxWidth:.infinity,alignment:.leading).background(.ultraThinMaterial)
+                Text(title).lineLimit(1).bold().padding(10).frame(maxWidth:.infinity,alignment:.leading).foregroundStyle(.white).background(Color.black.opacity(0.64))
             }.overlay { if running { FaceMeter(fraction:ratio) } }
             .overlay(alignment:.topTrailing) {
                 if !marked.isEmpty && !pet {
@@ -1700,7 +1737,7 @@ struct GroupTiles: View {
     var discovery: some View {
         VStack {
 
-            Button { withAnimation { expanded.toggle() } } label: {
+            Button { expanded.toggle() } label: {
                 HStack {
                     Label("Неназванные люди",systemImage:"person.2").bold()
                     Spacer()
@@ -1717,13 +1754,10 @@ struct GroupTiles: View {
                 }
                 Toggle("Ночью на зарядке",isOn:$nightly).font(.subheadline).onChange(of:nightly) { _ in shelf.scheduleNight() }
                 if shelf.lastID == GroupShelf.indexID { Text(shelf.message).font(.caption) }
-                let sets = unnamed
                 LazyVGrid(columns:columns,spacing:12) {
-                    ForEach(sets,id:\.first) { ids in
-                        if let first = ids.first {
-                            tile(first,"Снимков · \(ids.count)",first,false,false) {
-                                preview = Deck(title:"Без имени",photos:ids.compactMap { byID[$0] },key:"anonymous")
-                            }
+                    ForEach(visibleGroups) { row in
+                        tile(row.id,"Снимков · \(row.ids.count)",row.id,false,false) {
+                            preview = Deck(title:"Без имени",photos:row.ids.compactMap { byID[$0] },key:"anonymous")
                         }
                     }
                 }
@@ -1745,8 +1779,11 @@ struct GroupTiles: View {
             }
             discovery
         }
-        .onAppear { byID = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a}) }
-        .onChange(of:index.allMedia.id) { _ in byID = Dictionary(photos.map { ($0.localIdentifier,$0) },uniquingKeysWith:{a,_ in a}) }
+        .onAppear { updateRows() }
+        .onChange(of:expanded) { _ in updateRows() }
+        .onChange(of:index.allMedia.id) { _ in updateRows() }
+        .onChange(of:shelf.tileRevision) { _ in updateRows() }
+        .onChange(of:ignored) { _ in updateRows() }
         .onReceive(selectionState.actions) { action($0) }
         .alert("Вместе",isPresented:Binding(get:{ !info.isEmpty },set:{ if !$0 { info = "" } })) { Button("OK") { info = "" } } message: { Text(info) }
         .alert("Новый альбом RazSwipe",isPresented:$create) {
@@ -1940,7 +1977,7 @@ struct Home: View {
         if batch == nil { searchID = UUID() }
         let token = searchID
         let subjects = showSubjects
-        guard !terms.isEmpty || subjects || homeTab == 1 else { results = []; return }
+        guard !terms.isEmpty || subjects || pendingDeck?.hasPrefix("s") == true else { results = []; return }
         let initial = batch == nil ? scan.entries : [:]
         let search = engine
         let opened = deck?.key
@@ -2022,7 +2059,7 @@ struct Home: View {
                     Button { input = ""; query = ""; typing = false } label: { Image(systemName: "xmark.circle.fill") }
                     Button { search() } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
                 }
-            }.padding(13).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 17))
+            }.padding(13).background(Color(uiColor:.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 17))
             if !query.isEmpty {
                 Toggle("Включая просмотренные",isOn:$searchAll).font(.subheadline).onChange(of:searchAll) { _ in refreshResults() }
             }
@@ -2141,7 +2178,7 @@ struct Home: View {
                     Link(destination: URL(string: "https://t.me/ramslolx")!) {
                         Label("Написать разработчику",systemImage:"paperplane.fill")
                     }
-                    LabeledContent("Версия",value:"1.beta5")
+                    LabeledContent("Версия",value:"1")
                 }
             }.navigationTitle("Настройки")
         }
@@ -2165,7 +2202,6 @@ struct Home: View {
             reload(reuse:!additions.libraryEdited || changes.changed)
         } else {
             trace("library kept position")
-            if !query.isEmpty || !prefs.recent.isEmpty { refreshResults() }
         }
     }
     func reload(reuse:Bool = false) {
@@ -2253,8 +2289,9 @@ struct Home: View {
                             library
                             GeometryReader { proxy in
                                 let y = proxy.frame(in:.global).maxY
-                                Color.clear.onAppear { atEnd = y < UIScreen.main.bounds.height }
-                                    .onChange(of:y) { atEnd = $0 < UIScreen.main.bounds.height }
+                                let isEnd = y < UIScreen.main.bounds.height
+                                Color.clear.onAppear { atEnd = isEnd }
+                                    .onChange(of:isEnd) { atEnd = $0 }
                             }.frame(height:4)
                         }
                     }
@@ -2337,11 +2374,6 @@ struct Tile: View {
                         startPoint: .top, endPoint: .bottom)
                 }.opacity(group.finished ? 0.38 : 1)
             }
-            .overlay {
-                if #available(iOS 26.0, *), wide && group.key != "all" && !group.finished {
-                    Color.clear.glassEffect(.clear.interactive(), in: shape).allowsHitTesting(false)
-                }
-            }
             .overlay(alignment: .bottomLeading) {
                 if !group.finished {
                     VStack(alignment: .leading, spacing: 3) {
@@ -2385,23 +2417,55 @@ struct Tile: View {
 
 struct Cover: View {
     let photo: PHAsset
+    var compact = false
     @State private var image: UIImage?
     @State private var request: PHImageRequestID?
+    @State private var generation = UUID()
+    private static let cache: NSCache<NSString,UIImage> = {
+        let c = NSCache<NSString,UIImage>()
+        c.countLimit = 96
+        c.totalCostLimit = 24 * 1024 * 1024
+        return c
+    }()
+    func fetch(_ ticket:UUID) {
+        guard ticket == generation else { return }
+        let side:CGFloat = compact ? 320 : 440
+        let key = "\(photo.localIdentifier)/\(photo.modificationDate?.timeIntervalSince1970 ?? 0)" as NSString
+        if compact, let cached = Self.cache.object(forKey:key) { image = cached; return }
+        let opts = PHImageRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        opts.resizeMode = .fast
+        if compact { opts.deliveryMode = .highQualityFormat }
+        request = PHImageManager.default().requestImage(for:photo,targetSize:CGSize(width:side,height:side),contentMode:.aspectFill,options:opts) { value, info in
+            guard let value, (info?[PHImageCancelledKey] as? Bool) != true else { return }
+            DispatchQueue.main.async {
+                guard ticket == generation else { return }
+                if compact, let cg = value.cgImage {
+                    Self.cache.setObject(value,forKey:key,cost:cg.bytesPerRow * cg.height)
+                }
+                image = value
+            }
+        }
+    }
     var body: some View {
         GeometryReader { geo in
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
                     .frame(width: geo.size.width, height: geo.size.height).clipped()
             }
-        }.allowsHitTesting(false).onAppear {
-            let opts = PHImageRequestOptions()
-            opts.isNetworkAccessAllowed = true
-            opts.resizeMode = .fast
-            request = PHImageManager.default().requestImage(for: photo, targetSize: CGSize(width: 440, height: 440), contentMode: .aspectFill, options: opts) { value, _ in
-                if let value { DispatchQueue.main.async { image = value } }
+        }.allowsHitTesting(false).task(id:photo.localIdentifier) {
+            let ticket = UUID()
+            generation = ticket
+            if compact {
+                let key = "\(photo.localIdentifier)/\(photo.modificationDate?.timeIntervalSince1970 ?? 0)" as NSString
+                if let cached = Self.cache.object(forKey:key) { image = cached; return }
+                try? await Task.sleep(nanoseconds:65_000_000)
             }
+            if !Task.isCancelled { fetch(ticket) }
         }.onDisappear {
+            generation = UUID()
             if let request { PHImageManager.default().cancelImageRequest(request) }
+            request = nil
             image = nil
         }
     }
@@ -2900,6 +2964,7 @@ struct Review: View {
     @State private var newName = ""
     @State private var busy = false
     @State private var error = ""
+    @State private var saveCancelled = false
     @State private var queue = [PHAsset]()
     @State private var random = false
     @State private var filters = false
@@ -2955,6 +3020,7 @@ struct Review: View {
     func choose(_ pick: Pick) {
         guard !busy, let asset = current, ready == asset.localIdentifier else { return }
         if (pick == .trash && !asset.canPerform(.delete) || pick == .star && !asset.isFavorite && !asset.canPerform(.properties)) {
+            trace("review action unavailable")
             error = "iOS не разрешает это действие для этого файла."
             return
         }
@@ -2965,6 +3031,7 @@ struct Review: View {
     func apply() {
 
         guard !busy else { return }
+        saveCancelled = false
         trace("exit decisions=\(choices.count)")
         if choices.isEmpty { returnToGrid(saved:false); return }
         busy = true
@@ -2987,6 +3054,7 @@ struct Review: View {
             return !album.canPerform(.addContent)
         }) {
             busy = false
+            trace("review album unavailable")
             error = "Альбом недоступен. Вернитесь к просмотру и отмените выбор."
             return
         }
@@ -3024,7 +3092,15 @@ struct Review: View {
                 feed.historyChanged = true
                 if !trash.isEmpty || !stars.isEmpty || !existing.isEmpty || !fresh.isEmpty { feed.libraryEdited = true }
                 returnToGrid(saved:true)
-            } catch { failure("photo changes",error); self.error = error.localizedDescription }
+            } catch {
+                if ReviewOutcome.cancelled(error) {
+                    trace("photo changes cancelled")
+                    saveCancelled = true
+                } else {
+                    failure("photo changes",error)
+                    self.error = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -3191,7 +3267,7 @@ struct Review: View {
         .onChange(of: filters) { trace("filters open=\($0)") }
         .onChange(of: allowed) { trace("filters count=\($0.count)") }
         .onChange(of: selecting) { trace("albums open=\($0)") }
-        .onChange(of: error) { if !$0.isEmpty { trace("ERROR review action") } }
+
         .sheet(isPresented: $filters, onDismiss: {
             if lastSelection != allowed { rebuild(); lastSelection = allowed }
         }) { filterSheet }
@@ -3199,6 +3275,11 @@ struct Review: View {
             if let asset = current { PhotoCrop(asset:asset,practice:false,done:updated) }
         }
         .sheet(isPresented: $selecting) { albumSheet }
+        .alert("Сохранение отменено",isPresented:$saveCancelled) {
+            Button("Продолжить просмотр",role:.cancel) {}
+            Button("Повторить") { apply() }
+            Button("Выйти без сохранения",role:.destructive) { trace("discard"); returnToGrid(saved:false) }
+        } message: { Text("Фото не изменены. Ваш выбор сохранён до выхода из просмотра.") }
         .alert("Изменения не сохранены", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) {
             Button("Вернуться к просмотру", role: .cancel) {}
             Button("Выйти без сохранения", role: .destructive) { trace("discard"); returnToGrid(saved:false) }

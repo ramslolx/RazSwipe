@@ -1,6 +1,12 @@
-# RazSwipe 1.beta5
+# RazSwipe 1
 
-Сортировка фотографий на iPhone с iOS 16 и новее. [Скачать IPA](https://github.com/ramslolx/RazSwipe/releases/download/v1.beta5/RazSwipe.ipa) · [Релиз](https://github.com/ramslolx/RazSwipe/releases/tag/v1.beta5)
+Сортировка фотографий на iPhone с iOS 16 и новее. [Скачать IPA](https://github.com/ramslolx/RazSwipe/releases/download/v1/RazSwipe.ipa) · [Релиз](https://github.com/ramslolx/RazSwipe/releases/tag/v1)
+
+## Версия 1
+
+- В «Неназванных людях» список обновляется при изменении групп или медиатеки. Миниатюры повторно используются, а позиция прокрутки записывается реже.
+- Поле и карточка результата поиска без эффекта стекла.
+- При отмене системного подтверждения в «Фото» выбор остаётся в текущем просмотре. Можно повторить сохранение или выйти без изменений.
 
 ## Выбор людей и общие снимки
 

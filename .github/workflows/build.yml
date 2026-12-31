@@ -35,6 +35,7 @@ jobs:
           enum Kind { case photo }
           SWIFT
           sed -n '/^struct Deck:/,/^struct Ring:/p' RazSwipe.swift | sed '$d' >> ProgressTest.swift
+          sed -n '/^enum ReviewOutcome {/,/^}/p; /^struct PersonRow:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^struct NamedGroup:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^struct FaceClusters {/,/^}/p; /^final class FaceCache:/,/^}/p' RazSwipe.swift >> ProgressTest.swift
           sed -n '/^enum TogetherMatcher {/,/^}/p' RazSwipe.swift >> ProgressTest.swift
@@ -45,6 +46,18 @@ jobs:
           precondition(Vocabulary.keywords(["city"],0).contains("город"))
           precondition(Vocabulary.normalize("  АРТЁМ  ") == "артем")
           precondition(Vocabulary.keywords([],8).contains("собаки"))
+          precondition(ReviewOutcome.cancelled(NSError(domain:"PHPhotosErrorDomain",code:3072)))
+          precondition(!ReviewOutcome.cancelled(NSError(domain:"PHPhotosErrorDomain",code:3169)))
+          precondition(!ReviewOutcome.cancelled(NSError(domain:"Other",code:3072)))
+          var sample = NamedGroup(name:"sample",pet:false)
+          sample.examples = ["1"]
+          sample.scores = ["2":0.95,"3":0.98,"4":0.1]
+          sample.hidden = ["3"]
+          sample.linked = ["5"]
+          let tiles = (0..<1500).map { [String($0),"extra"] }
+          let visible = PersonRow.build(tiles,groups:[sample],ignored:["6"]) { $0 != "7" }
+          precondition(visible.count == 1495 && visible.prefix(3).map(\.id) == ["0","3","4"])
+          print("1500 groups and PhotoKit cancellation passed")
           var g = NamedGroup(name:"test",pet:false)
           g.scores = ["a":0.51,"b":0.54,"c":0.70]
           precondition(g.selected == ["c","b"])
@@ -151,9 +164,9 @@ jobs:
           test -s Payload/RazSwipe.app/detect.onnx
           if otool -L Payload/RazSwipe.app/RazSwipe | grep -q opencv2.framework; then exit 1; fi
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 1.beta5
+      - name: Publish RazSwipe 1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v1.beta5 >/dev/null 2>&1; then exit 0; fi
-          gh release create v1.beta5 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.beta5" --notes "iPhone · iOS 16+. Закреплённая панель выбора, общие снимки людей, сохранение позиции, Вся медиатека. Скачайте RazSwipe.ipa и подпишите через iLoader. На устройстве не тестировалось." --prerelease
+          if gh release view v1 >/dev/null 2>&1; then exit 0; fi
+          gh release create v1 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1" --notes "Оптимизированы прокрутка и миниатюры в «Неназванных людях». Убрано стекло в поиске. После отмены в «Фото» можно повторить сохранение без потери выбора. iOS 16+. IPA требует персональной подписи." --latest
