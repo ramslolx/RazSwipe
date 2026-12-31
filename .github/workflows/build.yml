@@ -103,6 +103,18 @@ jobs:
                   }
               }
           }
+          let bounds = CGSize(width:400,height:300)
+          let original = CGRect(origin:.zero,size:bounds)
+          let inset = CropMath.drag(original,in:bounds,from:.zero,by:CGSize(width:50,height:80))
+          precondition(inset == CGRect(x:50,y:80,width:350,height:220))
+          let edge = CropMath.drag(inset,in:bounds,from:CGPoint(x:400,y:140),by:CGSize(width:-90,height:50))
+          precondition(edge.width == 260 && edge.height == 220)
+          let moved = CropMath.drag(edge,in:bounds,from:CGPoint(x:200,y:160),by:CGSize(width:-1000,height:-500))
+          precondition(moved.origin == .zero && moved.size == edge.size)
+          let yearTest = YearSection.sections([Deck(title:"Dec",photos:[],done:3,key:"m202612"),Deck(title:"Jan",photos:[PHAsset(localIdentifier:"j")],key:"m202601"),Deck(title:"2025",photos:[],done:2,key:"m202501"),Deck(title:"undated",photos:[],done:1,key:"m000000")])
+          precondition(yearTest.map(\.id) == ["2026","2025","0000"])
+          precondition(yearTest[0].months.count == 2 && yearTest[0].summary.total == 4 && yearTest[0].summary.photos.count == 1)
+          print("Year grouping and free crop passed")
           let a = PHAsset(localIdentifier: "a")
           let b = PHAsset(localIdentifier: "b")
           UserDefaults.standard.set(["a","c"], forKey: "seen")
@@ -155,6 +167,41 @@ jobs:
           print("30k incremental test passed")
           SWIFT
           swift ProgressTest.swift
+      - name: Test journal across launches
+        run: |
+          cat > JournalTest.swift <<'SWIFT'
+          import Foundation
+          import Combine
+          SWIFT
+          sed -n '/^final class Diagnostics:/,/^}/p' RazSwipe.swift | sed '/^    @MainActor func start()/,/^    }/d;/write(GroupShelf.shared.summary)/d;s/private init()/init()/' >> JournalTest.swift
+          cat >> JournalTest.swift <<'SWIFT'
+          @MainActor func verifyJournal() {
+              let key = "diagnostics.activeFile11"
+              let defaults = UserDefaults.standard
+              defaults.removeObject(forKey:key)
+              precondition(!Diagnostics().active)
+              let name = "RazSwipe-" + UUID().uuidString + ".txt"
+              defaults.set(name,forKey:key)
+              do {
+                  let first = Diagnostics()
+                  precondition(first.active)
+                  first.write("before restart")
+              }
+              let second = Diagnostics()
+              precondition(second.active && !second.files.contains { $0.lastPathComponent == name })
+              second.write("after restart")
+              second.stop()
+              precondition(!Diagnostics().active)
+              let url = second.files.first { $0.lastPathComponent == name }!
+              let report = try! String(contentsOf:url,encoding:.utf8)
+              precondition(report.contains("before restart") && report.contains("after restart") && report.contains("STOP"))
+              second.remove(url)
+              print("Diagnostic resume, append and stop passed")
+          }
+          Task { @MainActor in verifyJournal(); exit(0) }
+          dispatchMain()
+          SWIFT
+          swift JournalTest.swift
       - run: bash -x build.sh
       - name: Verify iPhone binary
         run: |
@@ -164,9 +211,9 @@ jobs:
           test -s Payload/RazSwipe.app/detect.onnx
           if otool -L Payload/RazSwipe.app/RazSwipe | grep -q opencv2.framework; then exit 1; fi
           shasum -a 256 RazSwipe.ipa > SHA256.txt
-      - name: Publish RazSwipe 1
+      - name: Publish RazSwipe 1.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v1 >/dev/null 2>&1; then exit 0; fi
-          gh release create v1 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1" --notes "Оптимизированы прокрутка и миниатюры в «Неназванных людях». Убрано стекло в поиске. После отмены в «Фото» можно повторить сохранение без потери выбора. iOS 16+. IPA требует персональной подписи." --latest
+          if gh release view v1.1 >/dev/null 2>&1; then exit 0; fi
+          gh release create v1.1 RazSwipe.ipa SHA256.txt RS.png RS-dark.png --target "$GITHUB_SHA" --title "RazSwipe 1.1" --notes "Даты по годам и месяцам. Свободная обрезка за углы и стороны рамки. Удерживайте видео для временного звука. Журнал продолжается после перезапуска до ручной остановки. iOS 16+. IPA требует персональной подписи." --latest
